@@ -8,10 +8,15 @@
     [switch]$SkipComfyManager,
     [switch]$InstallCorrelationExtension,
     [switch]$NonInteractive,
-    [switch]$NoManagedPython
+    [switch]$NoManagedPython,
+    [switch]$NoManagedGit
 )
 
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1: make sure HTTPS downloads can use TLS 1.2, and skip the
+# progress bar that slows Invoke-WebRequest down many times over.
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = 'SilentlyContinue'
 $Root = $PSScriptRoot
 $DefaultDownloadCache = Join-Path $Root '.cache\huggingface'
 $DownloadCache = if (-not [string]::IsNullOrWhiteSpace($env:ARP_HF_CACHE_DIR)) {
@@ -31,6 +36,7 @@ $ComfyManagedByArp = $true
 $ResolvedPythonLauncher = $null
 $ManagedUvDir = Join-Path $Root 'tools\uv'
 $ManagedPythonDir = Join-Path $Root 'tools\python'
+$ManagedGitDir = Join-Path $Root 'tools\git'
 $PythonLauncherFailures = @()
 
 function Get-ArpVersion {
@@ -1197,6 +1203,106 @@ function Resolve-ComfyModelDestination {
         throw "ComfyUI model destination resolver returned an empty path for '$Destination'."
     }
     return $resolved
+}
+
+function Use-ManagedGitPath {
+    $gitCmd = Join-Path $ManagedGitDir 'cmd'
+    if ((Test-Path -LiteralPath (Join-Path $gitCmd 'git.exe')) -and -not (($env:PATH -split ';') -contains $gitCmd)) {
+        $env:PATH = "$gitCmd;$env:PATH"
+    }
+}
+
+function Install-ManagedGit {
+    # Portable MinGit goes into this repo's tools\git folder and is put on PATH for this
+    # install only, so a fresh PC needs no separate Git install.
+    Write-Host "Git was not found. Installing a private copy (MinGit) for ARP into $ManagedGitDir" -ForegroundColor Yellow
+    $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/git-for-windows/git/releases/latest' -UseBasicParsing
+    $asset = $release.assets | Where-Object { $_.name -match '^MinGit-[0-9.]+-64-bit\.zip$' } | Select-Object -First 1
+    if (-not $asset) {
+        throw "Could not find a 64-bit MinGit download in Git for Windows release $($release.tag_name)."
+    }
+    $archiveDir = Join-Path $Root '.cache\downloads'
+    $archive = Join-Path $archiveDir $asset.name
+    Ensure-Directory $archiveDir
+    Write-Host "Downloading $($asset.browser_download_url)"
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive -UseBasicParsing
+    if (Test-Path -LiteralPath $ManagedGitDir) {
+        Remove-Item -LiteralPath $ManagedGitDir -Recurse -Force
+    }
+    Ensure-Directory $ManagedGitDir
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($archive, $ManagedGitDir)
+    Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
+    Use-ManagedGitPath
+    if (-not (Get-Command 'git' -CommandType Application -ErrorAction SilentlyContinue)) {
+        throw "MinGit was extracted to $ManagedGitDir but git.exe is still not usable."
+    }
+    Write-Host "Installed Git: $(Join-Path $ManagedGitDir 'cmd\git.exe')"
+}
+
+function Test-VcRuntimeInstalled {
+    foreach ($key in @(
+        'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\x64'
+    )) {
+        $value = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+        if ($value -and $value.Installed -eq 1) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Install-VcRuntimeIfMissing {
+    # PyTorch's Windows wheels load DLLs (e.g. fbgemm.dll) that need the Microsoft Visual C++
+    # runtime, which a fresh Windows install may not have.
+    if (Test-VcRuntimeInstalled) {
+        Write-Host 'Microsoft Visual C++ runtime (x64) found.'
+        return
+    }
+    $archiveDir = Join-Path $Root '.cache\downloads'
+    $installer = Join-Path $archiveDir 'vc_redist.x64.exe'
+    Ensure-Directory $archiveDir
+    Write-Host 'Microsoft Visual C++ runtime (x64) not found. Downloading it from Microsoft.' -ForegroundColor Yellow
+    Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $installer -UseBasicParsing
+    Write-Host 'Installing it now. Windows may ask for administrator permission.' -ForegroundColor Yellow
+    $process = Start-Process -FilePath $installer -ArgumentList @('/install', '/passive', '/norestart') -Verb RunAs -Wait -PassThru
+    # 3010 means installed, restart recommended; 1638 means a newer version is already present.
+    if (@(0, 1638, 3010) -notcontains $process.ExitCode) {
+        throw "The Visual C++ runtime installer exited with code $($process.ExitCode). Install it from https://aka.ms/vs/17/release/vc_redist.x64.exe and rerun install_windows.bat."
+    }
+    Write-Host 'Microsoft Visual C++ runtime installed.'
+}
+
+function Show-NvidiaDriverStatus {
+    $smi = Get-Command 'nvidia-smi' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $smi) {
+        Write-Host 'nvidia-smi was not found. Install the latest NVIDIA driver before running ARP.' -ForegroundColor Yellow
+        return
+    }
+    $line = (& $smi.Source --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>$null | Select-Object -First 1)
+    if ([string]::IsNullOrWhiteSpace($line)) {
+        return
+    }
+    Write-Host "GPU: $line"
+    $parts = $line -split ',\s*'
+    $driver = $null
+    if ($parts.Count -ge 2 -and [version]::TryParse($parts[1].Trim(), [ref]$driver) -and $driver.Major -lt 580) {
+        Write-Host "NVIDIA driver $($parts[1].Trim()) is older than 580, which the CUDA 13 PyTorch build needs. Update the driver from https://www.nvidia.com/Download/index.aspx first." -ForegroundColor Yellow
+    }
+}
+
+Invoke-Step 'Check prerequisites' {
+    Show-NvidiaDriverStatus
+    Install-VcRuntimeIfMissing
+    Use-ManagedGitPath
+    if (Get-Command 'git' -CommandType Application -ErrorAction SilentlyContinue) {
+        Write-Host "Git found: $((Get-Command 'git' -CommandType Application | Select-Object -First 1).Source)"
+    } elseif ($NoManagedGit) {
+        throw 'Git was not found. Install Git for Windows from https://git-scm.com/download/win and rerun install_windows.bat.'
+    } else {
+        Install-ManagedGit
+    }
 }
 
 $mode = Resolve-ComfyInstallMode
