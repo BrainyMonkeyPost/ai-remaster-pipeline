@@ -1248,6 +1248,20 @@ class GuiSmokeTests(unittest.TestCase):
         finally:
             app.APP.stage_errors = {}
 
+    def test_top_bar_names_a_running_phase_that_is_not_ticked(self) -> None:
+        stages = tuple(stage for stage in app.STAGES if stage.key == "audio")
+        app.APP.running_stage_key, app.APP.running_stage = "shots", "Shot Detection"
+        try:
+            with (
+                mock.patch.object(app.APP, "active_stages", return_value=stages),
+                mock.patch.object(app.APP, "progress", return_value=[{"stage": stages[0].title, "status": "Waiting", "latest": ""}]),
+                mock.patch.object(app.APP, "estimate_running_progress", return_value={"percent": 30, "label": "Detecting shots"}),
+            ):
+                label = app.APP.phase_progress()["global"]["label"]
+        finally:
+            app.APP.running_stage_key, app.APP.running_stage = "", ""
+        self.assertIn("Running Shot Detection 30%: Detecting shots", label)
+
     def test_run_all_skips_stages_that_are_up_to_date(self) -> None:
         class DoneProcess:
             returncode = 0

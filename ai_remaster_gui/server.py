@@ -708,6 +708,13 @@ class PipelineApp:
             stages.append({"key": stage.key, "stage": title, "percent": percent, "label": label})
         global_percent = int(round((completed / max(1, len(active))) * 100))
         global_label = f"{global_percent}% complete"
+        if not active_label and self.running_stage_key and self.running_stage_key not in {stage.key for stage in active}:
+            # A phase outside the ticked ones (a tab's own Run button) has no bar of its own, so
+            # name it here; otherwise every other Run is refused with no visible reason.
+            running_title = self.running_stage or self.running_stage_key
+            detail = current.get("label", "") if current else ""
+            percent_text = f" {current['percent']}%" if current else ""
+            active_label = f"Running {running_title}{percent_text}" + (f": {detail}" if detail and detail != running_title else "")
         if active_label:
             global_label = f"{global_label} - {active_label}"
         return {"global": {"percent": global_percent, "label": global_label}, "stages": stages}
