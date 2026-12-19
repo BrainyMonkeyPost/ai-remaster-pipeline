@@ -42,6 +42,7 @@ from .references import (
     update_reference_guide_strength,
     update_reference_prompt,
     update_shot_ltx_strength,
+    update_shot_colour_method,
     add_reference_frame,
     delete_color_reference,
     extract_reference_frame,
@@ -380,8 +381,11 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         data = self.read_json()
         if parsed.path == "/api/settings":
-            state.APP.update_settings(str(data.get("stage", "")), data.get("values", {}))
-            self.send_json({"ok": True})
+            def save_settings():
+                state.APP.update_settings(str(data.get("stage", "")), data.get("values", {}))
+                return {}
+
+            self._send_result("Settings save", save_settings)
         elif parsed.path == "/api/run":
             ok, message = state.APP.run_all(keep_shots=bool(data.get("keep_shots"))) if data.get("all") else state.APP.run_stage(str(data.get("stage", "")))
             self.send_json({"ok": ok, "message": message})
@@ -457,6 +461,11 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/shot-ltx-strength":
             self._send_result("Shot LTX strength update", lambda: {
                 **update_shot_ltx_strength(str(data.get("manifest", "")), int(data.get("index", 0)), str(data.get("key", "")), str(data.get("value", ""))),
+                "state": state.APP.state("colour"),
+            })
+        elif parsed.path == "/api/shot-colour-method":
+            self._send_result("Shot colour method update", lambda: {
+                **update_shot_colour_method(str(data.get("manifest", "")), int(data.get("index", 0)), str(data.get("method", ""))),
                 "state": state.APP.state("colour"),
             })
         elif parsed.path == "/api/reference-ltx-strength":

@@ -213,7 +213,7 @@ function upscaleMainFields(st) {
     // The CQ Enhancer restores at 720p; its finishing upscaler's own settings follow.
     backend = settings('upscale').cq_finish || 'flashvsr';
     fieldKeys.push(
-      'cq_finish', 'cq_base', 'cq_short_edge', 'cq_frame_rate', 'cq_colour', 'cq_guide_strength',
+      'cq_finish', 'cq_base', 'cq_sampling', 'cq_short_edge', 'cq_frame_rate', 'cq_colour', 'cq_fade_follow', 'cq_guide_strength',
       'cq_lora_strength', 'cq_chunk_seconds', 'cq_continuity', 'cq_seed', 'cq_prompt',
     );
   }
@@ -221,7 +221,10 @@ function upscaleMainFields(st) {
   fieldKeys.push('blend_strength');
   // Auto target size multiplies FlashVSR's input by its scale, so it only applies when FlashVSR delivers.
   if (backend === 'flashvsr') fieldKeys.push('auto_target_size');
-  fieldKeys.push('target_width', 'target_height', 'chunk_seconds', 'overlap_frames', 'preview_seconds');
+  // FlashVSR+ sizes its own resumable chunks (flashvsrplus_chunk_seconds); overlap is the warm-up before a mid-shot join.
+  fieldKeys.push('target_width', 'target_height');
+  if (backend !== 'flashvsrplus') fieldKeys.push('chunk_seconds');
+  fieldKeys.push('overlap_frames', 'preview_seconds');
   return fieldKeys
     .map(key => fieldHtml(st, st.fields.find(f => f[0] === key)))
     .join('');
@@ -240,6 +243,13 @@ function upscaleBackendFieldKeys(backend) {
     return [
       'ltx25_source_fidelity', 'ltx25_lora_strength', 'ltx25_guidance_scale', 'ltx25_seed',
       'ltx25_prompt', 'ltx25_negative_prompt',
+    ];
+  }
+  if (backend === 'flashvsrplus') {
+    return [
+      'flashvsrplus_mode', 'flashvsrplus_color_fix', 'flashvsrplus_temporal_compression',
+      'flashvsrplus_chunk_seconds', 'flashvsrplus_snap_to_cuts', 'flashvsrplus_blend_seconds', 'flashvsrplus_decode_every',
+      'flashvsrplus_cache_offload', 'flashvsrplus_fast_encode', 'flashvsrplus_seed',
     ];
   }
   if (backend === 'seedvr2') {

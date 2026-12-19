@@ -1371,40 +1371,42 @@ function restoreShotActionButton(button) {
 
 async function mergeShot(manifest, index, button = null) {
   if (!confirm('Merge this shot with the next one and use the same reference?')) return;
-
-  const snap = captureScrollState();
-  markShotActionBusy(button, 'Merging...');
-  const result = await postJson('/api/shot-merge', { manifest, index });
-  if (!result.ok) {
-    restoreShotActionButton(button);
-    return alert(result.error || 'Could not merge shots');
-  }
-
-  await redrawWithState(result.state, snap, true);
+  await editShotStructure('/api/shot-merge', manifest, index, button, 'Merging...', 'Could not merge shots');
 }
 
 async function splitShot(manifest, index, button = null) {
   if (!confirm('Split this shot at its midpoint? Existing generated references for the two halves will be cleared.')) return;
-
-  const snap = captureScrollState();
-  markShotActionBusy(button, 'Splitting...');
-  const result = await postJson('/api/shot-split', { manifest, index });
-  if (!result.ok) {
-    restoreShotActionButton(button);
-    return alert(result.error || 'Could not split shot');
-  }
-
-  await redrawWithState(result.state, snap, true);
+  await editShotStructure('/api/shot-split', manifest, index, button, 'Splitting...', 'Could not split shot');
 }
 
-// Boundary saves run strictly in order: rapid nudges or quick successive drags must not
-// let an older response overwrite a newer edit.
+let shotStructureEditPending = false;
 let shotBoundarySaveChain = Promise.resolve();
 
+async function editShotStructure(path, manifest, index, button, label, errorMessage) {
+  if (shotStructureEditPending) return;
+  shotStructureEditPending = true;
+  const snap = captureScrollState();
+  markShotActionBusy(button, label);
+  try {
+    // Row indices change after a split or merge. Finish older boundary edits first.
+    await shotBoundarySaveChain;
+    const result = await postJson(path, { manifest, index });
+    if (!result.ok) return alert(result.error || errorMessage);
+    await redrawWithState(result.state, snap, true);
+  } catch (error) {
+    alert(error.message || errorMessage);
+  } finally {
+    shotStructureEditPending = false;
+    restoreShotActionButton(button);
+  }
+}
+
 function setShotBoundary(manifest, index, edge, frame) {
+  if (shotStructureEditPending) return;
   shotBoundarySavesInFlight += 1;
   shotBoundarySaveChain = shotBoundarySaveChain
     .then(() => saveShotBoundary(manifest, index, edge, frame))
+    .catch(error => alert(error.message || 'Could not update shot boundary'))
     .finally(() => { shotBoundarySavesInFlight -= 1; });
   return shotBoundarySaveChain;
 }
@@ -1467,6 +1469,13 @@ async function saveShotLtxStrength(manifest, index, key, value) {
   await redrawWithState(result.state, snap, true);
 }
 
+async function saveShotColourMethod(manifest, index, method) {
+  const snap = captureScrollState();
+  const result = await postJson('/api/shot-colour-method', { manifest, index, method });
+  if (!result.ok) return alert(result.error || "Could not update the shot's colour method");
+  await redrawWithState(result.state, snap, true);
+}
+
 async function saveReferenceLtxStrength(manifest, index, reference_index, value) {
   const snap = captureScrollState();
   const result = await postJson('/api/reference-ltx-strength', { manifest, index, reference_index, value });
@@ -1511,6 +1520,7 @@ async function saveShotCqAnchor(manifest, index, chunk) {
 }
 
 function nudgeShotBoundary(manifest, index, edge, frames) {
+  if (shotStructureEditPending) return;
   // Nudge from the slider's live value, not the last server response, so several quick
   // clicks accumulate instead of all resolving to the same frame.
   const input = document.getElementById(`shotBoundaryRange_${edge}_${index}`);
@@ -1831,14 +1841,13 @@ async function saveGlobalPipelineOptions() {
   restoreScrollState(snap);
 }
 
-async function saveGlobalSection() {
-  await postJson('/api/settings', {
-    stage: 'global',
-    values: {
-      section_start: document.getElementById('sectionStart')?.value || '0',
-      section_end: document.getElementById('sectionEnd')?.value || '',
-    },
-  });
+// Only the edge that moved is sent. A range input rounds its value to its step, so sending the
+// other slider too would overwrite that edge's saved time with the rounded one.
+async function saveGlobalSection(edge) {
+  const values = edge === 'start'
+    ? { section_start: document.getElementById('sectionStart')?.value || '0' }
+    : { section_end: document.getElementById('sectionEnd')?.value || '' };
+  await postJson('/api/settings', { stage: 'global', values });
   state = await api(stateUrl());
   pruneSelected();
   updateOverviewDynamicStatus();
@@ -1883,7 +1892,7 @@ async function nudgeSectionBoundary(edge, frames) {
   slider.value = Math.min(max, Math.max(min, current + frames * step)).toFixed(6);
   const label = document.getElementById(labelId);
   if (label) label.textContent = formatSeconds(slider.value);
-  await saveGlobalSection();
+  await saveGlobalSection(edge);
 }
 
 async function markSourceSection(edge) {
@@ -1895,7 +1904,7 @@ async function markSourceSection(edge) {
   const label = document.getElementById(edge === 'start' ? 'sectionStartLabel' : 'sectionEndLabel');
   if (label) label.textContent = formatSeconds(target.value);
 
-  await saveGlobalSection();
+  await saveGlobalSection(edge);
 }
 
 async function browseGlobalSource() {

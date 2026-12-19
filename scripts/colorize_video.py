@@ -3,16 +3,18 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import io
 import json
 import shutil
 import subprocess
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
 import artifact_ids as aid
 import ltx_colorize
 import openai_generate_reference as openai_images
-from reference_sets import EXTRA_REFERENCES_FIELD, REFERENCE_KEYS, additional_references, reference_items
+from reference_sets import EXTRA_REFERENCES_FIELD, REFERENCE_KEYS, additional_references, encode_additional_references, reference_items
 from comfy_api import ensure_node_types, extract_output_files, queue_prompt, wait_for_comfy, wait_for_prompt
 from common import (
     ROOT,
@@ -29,11 +31,16 @@ from common import (
     video_info,
     write_signature,
 )
+from dependency_manager import H3_COLOR_MODELS, H3_LICENSE_REQUIRED
 from intermediate_video import codec_args as intermediate_codec_args, comfy_video_combine_inputs, container_args
 from stream_copy import copy_join, count_video_packets, require_frames
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
 REFERENCE_INPUT_COPY_STRATEGY = "content-keyed-v1"
+# A shot can use a different colourisation method from the rest of the project, for the shots the
+# project's method leaves grey or washed out. Empty follows the Colour tab's method.
+COLOUR_METHOD_FIELD = "colour_method"
+SHOT_METHODS = ("deepexemplar", "colormnet", "cmnet2", "ltx", "openai")
 
 
 def read_manifest(path: Path) -> tuple[str | None, list[dict[str, str]]]:
@@ -71,7 +78,7 @@ def parse_time(text: str) -> float:
 
 
 def method_suffix(method: str) -> str:
-    if method in {"colormnet", "cmnet2", "openai", "ltx"}:
+    if method in {"colormnet", "cmnet2", "openai", "ltx", *H3_COLOR_MODELS}:
         return method
     return "deepexemplar"
 
@@ -213,8 +220,8 @@ def default_output(manifest: Path, manifest_source: str | None, method: str) -> 
     return ROOT / "intermediate" / "outpainted_colorized" / aid.artifact_name(aid.source_word(name_src), "color", ident, "mkv")
 
 
-def reference_signature(row: dict[str, str]) -> dict[str, Any]:
-    refs = row_references(row)
+def reference_signature(row: dict[str, str], *, colour_only: bool = False) -> dict[str, Any]:
+    refs = row_references(row, colour_only=colour_only)
     return {
         "start": row.get("start", ""),
         "end": row.get("end", ""),
@@ -242,10 +249,12 @@ def row_path_signature(row: dict[str, str], key: str) -> dict[str, Any]:
     return sig
 
 
-def shot_input_signature(row: dict[str, str]) -> dict[str, Any]:
+def shot_input_signature(row: dict[str, str], *, colour_only: bool = False) -> dict[str, Any]:
     """Everything about a manifest row that can make a cached shot segment stale."""
-    refs = row_references(row)
-    unsigned_row_keys = {"color_reference_previous", *LTX_ROW_KEYS}
+    refs = row_references(row, colour_only=colour_only)
+    # A shot's own colour method is signed by the run that uses it (shot_method_segments), so adding
+    # the column leaves every cached segment of the project's own method valid.
+    unsigned_row_keys = {"color_reference_previous", COLOUR_METHOD_FIELD, *LTX_ROW_KEYS}
     signed = {key: row.get(key, "") for key in sorted(row) if key not in unsigned_row_keys}
     if signed.get(EXTRA_REFERENCES_FIELD):
         # Extra references carry their own optional keys; only what they show is signed here.
@@ -295,6 +304,10 @@ def method_settings_signature(args: argparse.Namespace) -> dict[str, Any]:
         )
     elif args.method == "ltx":
         settings.update(ltx_colorize.settings_signature(args))
+    elif args.method in H3_COLOR_MODELS:
+        import minimax_h3_colorize
+
+        settings.update(minimax_h3_colorize.settings_signature(args.method))
     elif args.method == "cmnet2":
         settings.update(
             {
@@ -315,7 +328,11 @@ def method_settings_signature(args: argparse.Namespace) -> dict[str, Any]:
     return settings
 
 
-def signature(args: argparse.Namespace, manifest: Path, source_video: Path, rows: list[dict[str, str]]) -> dict[str, Any]:
+def signature(
+    args: argparse.Namespace, manifest: Path, source_video: Path, rows: list[dict[str, str]],
+    *, override_indices: Collection[int] = (),
+) -> dict[str, Any]:
+    colour_only = [args.method in H3_COLOR_MODELS and index not in override_indices for index in range(len(rows))]
     return {
         "version": 11,
         "tool": "colorize_video.py",
@@ -325,8 +342,8 @@ def signature(args: argparse.Namespace, manifest: Path, source_video: Path, rows
         "source_video": root_relative(source_video),
         "source_fingerprint": file_fingerprint(source_video),
         "grayscale_video_input": args.method != "openai",
-        "references": [reference_signature(row) for row in rows],
-        "shot_inputs": [shot_input_signature(row) for row in rows],
+        "references": [reference_signature(row, colour_only=only) for row, only in zip(rows, colour_only)],
+        "shot_inputs": [shot_input_signature(row, colour_only=only) for row, only in zip(rows, colour_only)],
         "settings": method_settings_signature(args),
         **({"ltx_shots": [ltx_shot_signature(row) for row in rows]} if args.method == "ltx" else {}),
     }
@@ -344,13 +361,19 @@ def row_reference(row: dict[str, str]) -> Path:
     return path
 
 
-def row_references(row: dict[str, str]) -> list[dict[str, Any]]:
+def row_references(row: dict[str, str], *, colour_only: bool = False) -> list[dict[str, Any]]:
     values: list[dict[str, Any]] = []
     for item in reference_items(row):
         effective = dict(row)
         effective.update(item)
+        if colour_only:
+            reference = effective.get("color_reference") or effective.get("reference")
+            if not reference or not (path := resolve_path(reference)).is_file():
+                continue
+        else:
+            path = row_reference(effective)
         values.append({
-            "path": row_reference(effective),
+            "path": path,
             "selected_frame": optional_int(item.get("selected_frame")),
             "guide_strength": optional_float(item.get("guide_strength")),
         })
@@ -972,6 +995,7 @@ def run_cmnet2_colorization(
     height: int,
     fps: float,
     total_frames: int,
+    shot_segments: dict[int, Path] | None = None,
 ) -> int:
     """Colorize each true shot with every one of its timed CMNET2 reference anchors."""
     from cmnet2_runtime import CMNet2Session, resolve_model
@@ -985,6 +1009,9 @@ def run_cmnet2_colorization(
     chunks: list[Path] = []
 
     for index, row in enumerate(rows):
+        if shot_segments and index in shot_segments:
+            chunks.append(shot_segments[index])
+            continue
         item = plan[index]
         start_frame, end_frame = item["start"], item["end"]
         frame_count = max(1, end_frame - start_frame)
@@ -1052,13 +1079,131 @@ def run_cmnet2_colorization(
     return 0
 
 
+def shot_methods(rows: list[dict[str, str]], base_method: str) -> dict[int, str]:
+    """Shot index -> its own colour method, for shots that don't follow the project's method."""
+    methods: dict[int, str] = {}
+    for index, row in enumerate(rows):
+        method = str(row.get(COLOUR_METHOD_FIELD, "") or "").strip().lower()
+        if not method or method == base_method:
+            continue
+        if method not in SHOT_METHODS:
+            raise RuntimeError(f"Shot {index + 1} has an unknown colour method {method!r}: use one of {', '.join(SHOT_METHODS)}, or leave it empty.")
+        methods[index] = method
+    return methods
+
+
+def shot_methods_signature(args: argparse.Namespace, methods: dict[int, str]) -> dict[str, Any]:
+    """Each overridden shot's method and that method's settings, so changing either redoes the project's colour output."""
+    return {str(index): method_settings_signature(argparse.Namespace(**{**vars(args), "method": method})) for index, method in methods.items()}
+
+
+def shot_clip_row(row: dict[str, str], start: int, frames: int, fps: float) -> dict[str, str]:
+    """The shot's manifest row for a clip that begins at the shot's first frame: reference frames move with it."""
+    def shift(value: str | None) -> str:
+        frame = optional_int(value)
+        return "" if frame is None else str(max(0, min(frames - 1, frame - start)))
+
+    local = dict(row)
+    local.update({
+        "start_frame": "0",
+        "end_frame": str(frames),
+        "start": "0",
+        "end": f"{frames / fps:.6f}",
+        "selected_frame": shift(row.get("selected_frame")),
+        "fade_to_next": "false",
+        "crossfade_seconds": "",
+        COLOUR_METHOD_FIELD: "",
+    })
+    extras = additional_references(row)
+    if extras:
+        for item in extras:
+            item["selected_frame"] = shift(item.get("selected_frame"))
+        local[EXTRA_REFERENCES_FIELD] = encode_additional_references(extras)
+    return local
+
+
+def write_text_if_changed(path: Path, text: str) -> None:
+    # Signatures fingerprint files with their mtime: rewriting the same text would redo the shot.
+    if path.exists() and path.read_text(encoding="utf-8") == text:
+        return
+    path.write_text(text, encoding="utf-8")
+
+
+def encode_video(ffmpeg: str, source: Path, output: Path, input_args: list[str], vf: str, fps: float, frames: int, what: str) -> None:
+    partial = output.with_suffix(output.suffix + ".partial" + output.suffix)
+    cmd = [
+        ffmpeg, "-y", *input_args, "-i", str(source), "-vf", vf, "-an", "-r", f"{fps:.8f}", "-fps_mode", "cfr",
+        *working_codec_args(), *working_container_args(partial), str(partial),
+    ]
+    print(" ".join(cmd), flush=True)
+    subprocess.run(cmd, check=True)
+    require_frames(ffmpeg, partial, frames, what)
+    replace_with_retry(partial, output)
+
+
+def shot_method_segments(
+    args: argparse.Namespace,
+    rows: list[dict[str, str]],
+    plan: list[dict[str, int]],
+    methods: dict[int, str],
+    source_video: Path,
+    ffmpeg: str,
+    width: int,
+    height: int,
+    fps: float,
+) -> dict[int, Path]:
+    """Colourise each overridden shot on its own with its own method; returns shot index -> a segment
+    matching the project's segments (same frames, size and rate), to stitch in place of that shot's."""
+    if not methods:
+        return {}
+    cache_dir = ROOT / ".cache" / "colorized_chunks" / "shot_methods" / safe_stem(source_video.name)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    source_sig = file_fingerprint(source_video)
+    segments: dict[int, Path] = {}
+    for index, method in methods.items():
+        start, end = plan[index]["start"], plan[index]["end"]
+        frames = max(1, end - start)
+        stem = f"shot_{index:04d}_{start:06d}_{end:06d}"
+        # The shot's own frames, as a clip of the project's source (each method prepares its own input from it).
+        clip = cache_dir / f"{stem}_source.mkv"
+        clip_sig = {"kind": "shot clip", "source": source_sig, "frames": [start, end], "fps": fps, "profile": CURRENT_INTERMEDIATE_PROFILE}
+        if args.force or not resumable_output(clip, clip_sig):
+            encode_video(ffmpeg, source_video, clip, ["-ss", f"{max(0.0, (start - 0.5) / fps):.6f}"],
+                         f"trim=end_frame={frames},setpts=N/({fps:.8f}*TB),setsar=1", fps, frames, f"Shot {index + 1}'s clip")
+            write_signature(clip, clip_sig)
+        row = shot_clip_row(rows[index], start, frames, fps)
+        buffer = io.StringIO(newline="")
+        buffer.write(f"# source_video={root_relative(clip)}\n")
+        writer = csv.DictWriter(buffer, fieldnames=list(row), lineterminator="\n")
+        writer.writeheader()
+        writer.writerow(row)
+        manifest = cache_dir / f"{stem}_{method}.csv"
+        write_text_if_changed(manifest, buffer.getvalue())
+        child = argparse.Namespace(**vars(args))
+        child.method, child.manifest, child.source_video = method, str(manifest), str(clip)
+        child.output, child.limit, child.dry_run = str(cache_dir / f"{stem}_{method}.mkv"), None, False
+        print(f"Shot {index + 1} (frames {start}-{end}) uses its own colour method: {method} (the project uses {args.method})", flush=True)
+        run(child)
+        # Same size, rate and frame count as the project's own segments, so the stitch and its crossfades treat it as one of them.
+        segment = cache_dir / f"{stem}_{method}_{width}x{height}.mkv"
+        segment_sig = {"kind": "shot method segment", "colorized": file_fingerprint(Path(child.output)), "size": [width, height], "fps": fps, "frames": frames, "profile": CURRENT_INTERMEDIATE_PROFILE}
+        if args.force or not resumable_output(segment, segment_sig, width=width, height=height):
+            encode_video(ffmpeg, Path(child.output), segment, [],
+                         f"setpts=N/({fps:.8f}*TB),fps={fps:.8f},scale={width}:{height}:flags=lanczos,tpad=stop_mode=clone:stop=3,"
+                         f"trim=end_frame={frames},setpts=N/({fps:.8f}*TB),setsar=1", fps, frames, f"Shot {index + 1}'s {method} segment")
+            write_signature(segment, segment_sig)
+        segments[index] = segment
+    return segments
+
+
 def build_parser() -> argparse.ArgumentParser:
     config = load_local_config()
     parser = argparse.ArgumentParser(description="Colorize outpainted video shots with reference-guided ComfyUI colorization.")
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--source-video", help="Override the # source_video from the manifest.")
     parser.add_argument("--output")
-    parser.add_argument("--method", choices=["deepexemplar", "colormnet", "cmnet2", "openai", "ltx", "both"], default="deepexemplar")
+    parser.add_argument("--method", choices=["deepexemplar", "colormnet", "cmnet2", "openai", "ltx", "both", *H3_COLOR_MODELS], default="deepexemplar")
+    parser.add_argument("--h3-license-confirmed", action="store_true", help="Confirm you are licensed to use MiniMax H3.")
     parser.add_argument("--comfy-url", default=config.get("comfy_url", "http://127.0.0.1:8188"))
     parser.add_argument("--comfy-dir", default=config.get("comfy_dir", str(ROOT / "tools" / "comfyui")))
     parser.add_argument("--comfy-output-root", default="")
@@ -1131,14 +1276,29 @@ def run(args: argparse.Namespace) -> int:
     output = resolve_path(args.output) if args.output else default_output(manifest, source_from_manifest, args.method)
     source_info = video_info(source_video)
     source_width, source_height = int(source_info["width"]), int(source_info["height"])
+    is_h3 = args.method in H3_COLOR_MODELS
     if args.method == "ltx":
         target_width, target_height = ltx_colorize.ltx_dimensions(source_width, source_height, args.ltx_height)
     else:
         target_width, target_height = processing_dimensions(source_width, source_height, args.processing_height)
-    sig = signature(args, manifest, source_video, rows)
+        if is_h3:
+            import minimax_h3_colorize
+
+            target_width, target_height = minimax_h3_colorize.dimensions(target_width, target_height)
+            if not args.dry_run and not args.h3_license_confirmed:
+                raise RuntimeError(H3_LICENSE_REQUIRED)
+    methods = shot_methods(rows, args.method)
+    if methods and args.method == "openai":
+        raise RuntimeError("Choose a shot-based project colour method to apply individual shot overrides. "
+                           "OpenAI Cloud processes the project frame by frame.")
+    sig = signature(args, manifest, source_video, rows, override_indices=methods)
+    if methods:
+        sig["shot_methods"] = shot_methods_signature(args, methods)
     if not args.force and resumable_output(output, sig, width=target_width, height=target_height):
         print(f"Reuse colorized video: {output}", flush=True)
         return 0
+    if args.dry_run and methods:
+        print("Shots with their own colour method: " + ", ".join(f"shot {index + 1} {method}" for index, method in methods.items()), flush=True)
     if args.dry_run:
         if args.method == "openai":
             counts = [len(row_references(row)) for row in rows]
@@ -1187,12 +1347,25 @@ def run(args: argparse.Namespace) -> int:
     processing_video = prepare_processing_video(ffmpeg, source_video, target_width, target_height, source_width, source_height)
     info = video_info(processing_video)
     width, height, fps, total_frames = int(info["width"]), int(info["height"]), float(info["fps"]), int(info["frames"])
+    plan, transitions = shot_plan(rows, total_frames, fps)
+    shot_segments = shot_method_segments(args, rows, plan, methods, source_video, ffmpeg, width, height, fps)
     if args.method == "ltx":
-        plan, transitions = shot_plan(rows, total_frames, fps)
-        segments = ltx_colorize.run_ltx_colorization(args, processing_video, rows, plan, row_references, ffmpeg, width, height, fps)
+        segments = ltx_colorize.run_ltx_colorization(args, processing_video, rows, plan, row_references, ffmpeg, width, height, fps, shot_segments)
         stitch_colorized(ffmpeg, segments, transitions, output, fps, safe_stem(source_video.name))
         write_signature(output, sig)
         print(f"Wrote LTX Colorizer video: {output}", flush=True)
+        return 0
+    if is_h3:
+        references = [
+            [] if index in shot_segments else row_references(row, colour_only=True)
+            for index, row in enumerate(rows)
+        ]
+        segments = minimax_h3_colorize.run_colorization(
+            args, processing_video, plan, references, ffmpeg, width, height, fps, shot_segments,
+        )
+        stitch_colorized(ffmpeg, segments, transitions, output, fps, safe_stem(source_video.name))
+        write_signature(output, sig)
+        print(f"Wrote MiniMax H3 colorized video: {output}", flush=True)
         return 0
     if args.method == "cmnet2":
         return run_cmnet2_colorization(
@@ -1206,6 +1379,7 @@ def run(args: argparse.Namespace) -> int:
             height,
             fps,
             total_frames,
+            shot_segments,
         )
 
     comfy_dir = resolve_path(args.comfy_dir)
@@ -1223,10 +1397,12 @@ def run(args: argparse.Namespace) -> int:
     ensure_node_types(args.comfy_url, required_nodes, f"{args.method} colourisation")
 
     chunks: list[Path] = []
-    plan, transitions = shot_plan(rows, total_frames, fps)
     cache_dir = ROOT / ".cache" / "colorized_chunks" / method_suffix(args.method) / safe_stem(source_video.name)
     cache_dir.mkdir(parents=True, exist_ok=True)
     for index, row in enumerate(rows):
+        if index in shot_segments:
+            chunks.append(shot_segments[index])
+            continue
         item = plan[index]
         start_frame = item["start"]
         end_frame = item["end"]

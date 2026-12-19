@@ -569,6 +569,42 @@ def extract_last_frame_as_guide(previous_raw: Path, chunk_dir: Path) -> Path:
     return target
 
 
+def extract_handoff_frame_as_guide(previous_raw: Path, chunk_dir: Path, frame_index: int) -> Path:
+    """Extract the previous chunk's frame that shows the same source frame as this chunk's frame 0.
+
+    Chunks overlap, so the previous chunk's LAST frame is several source frames after this
+    chunk's first frame.  Used as the frame-0 start guide, that last frame gave LTX margins from
+    one moment while the film band (the IC guide video) showed another, so frame 0 came out as a
+    mix of two frames.  The overlap's first frame (index start - previous_start in the previous
+    raw) is the frame that really lines up.  Frames are decoded in order up to the index so the
+    pick is exact (container seeking can land a frame or two off).
+    """
+    import cv2
+
+    target = chunk_dir / f"guide_handoff_{safe_stem(previous_raw.name)}_f{int(frame_index):05d}.png"
+    if target.exists() and target.stat().st_mtime_ns >= previous_raw.stat().st_mtime_ns:
+        return target
+    cap = cv2.VideoCapture(str(previous_raw))
+    frame = None
+    ok = False
+    for _ in range(int(frame_index) + 1):
+        ok, frame = cap.read()
+        if not ok:
+            break
+    cap.release()
+    if not ok or frame is None:
+        raise RuntimeError(f"Could not extract frame {frame_index} from previous chunk: {previous_raw}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Same pixel-preserving rule as extract_last_frame_as_guide: the file is fingerprinted.
+    if target.exists():
+        existing = cv2.imread(str(target), cv2.IMREAD_UNCHANGED)
+        if existing is not None and existing.shape == frame.shape and existing.dtype == frame.dtype and bool((existing == frame).all()):
+            return target
+    if not cv2.imwrite(str(target), frame):
+        raise RuntimeError(f"Could not write previous-chunk hand-off guide frame: {target}")
+    return target
+
+
 def set_widget_if_node(workflow: dict[str, Any], node_id: str | None, widget: str | int, value: Any) -> None:
     if not node_id:
         return
@@ -2131,14 +2167,25 @@ def prune_api_prompt(prompt: dict[str, Any], output_node_id: str) -> dict[str, A
     return {node_id: node for node_id, node in prompt.items() if node_id in needed}
 
 
-def save_chunk_for_profile(prompt: dict[str, Any], output_node_id: str, profile: str) -> dict[str, Any]:
+def save_chunk_for_profile(
+    prompt: dict[str, Any], output_node_id: str, profile: str, *, has_audio: bool = True,
+) -> dict[str, Any]:
     """Save LTX's decoded frames in the intermediate profile instead of through core SaveVideo.
 
     SaveVideo always writes 8-bit 4:2:0 H.264 at libx264's default CRF 23, so every
     raw chunk lost detail and chroma before ARP's intermediate profile ever applied.
     """
     save = prompt.get(str(output_node_id))
-    if not save or save.get("class_type") != "SaveVideo":
+    if not save:
+        return prompt
+    if save.get("class_type") == "VHS_VideoCombine":
+        inputs = dict(save["inputs"])
+        inputs.setdefault("trim_to_audio", False)
+        if not has_audio:
+            inputs.pop("audio", None)
+        patched = {**prompt, str(output_node_id): {**save, "inputs": inputs}}
+        return prune_api_prompt(patched, output_node_id)
+    if save.get("class_type") != "SaveVideo":
         return prompt
     create_id = str(save["inputs"]["video"][0])
     create = prompt.get(create_id, {})
@@ -2155,7 +2202,7 @@ def save_chunk_for_profile(prompt: dict[str, Any], output_node_id: str, profile:
         "pingpong": False,
         "save_output": True,
     }
-    if "audio" in create["inputs"]:
+    if has_audio and "audio" in create["inputs"]:
         inputs["audio"] = create["inputs"]["audio"]
     patched = dict(prompt)
     patched[str(output_node_id)] = {"class_type": "VHS_VideoCombine", "inputs": inputs}
@@ -2605,6 +2652,21 @@ def patch_ephemeral_ltx_text_encoder(
     return prompt
 
 
+def chunk_manifest_guide_digests(chunk_manifest: Path) -> dict[str, str | None]:
+    """Content digest of every guide image the chunk manifest names, keyed by its path."""
+    with chunk_manifest.open("r", encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(line for line in handle if not line.startswith("#")))
+    digests: dict[str, str | None] = {}
+    for row in rows:
+        for guide in _guide_frames_from_row(row):
+            image = str(guide.get("image") or "").strip()
+            if not image or image in digests:
+                continue
+            path = Path(image) if Path(image).is_absolute() else ROOT / image
+            digests[image] = file_fingerprint(path)["sha256"] if path.is_file() else None
+    return dict(sorted(digests.items()))
+
+
 def raw_signature(args, workflow_path: Path, prepared: Path, seed: int | None = None, prompt_suffix: str = "", negative_suffix: str = "", guide_image: Path | None = None, extra_guides: "list[dict] | None" = None, auto_guide: bool = False, chunk_manifest: Path | None = None) -> dict[str, Any]:
     prompt_text = combine_prompt(args.prompt, prompt_suffix)
     negative_text = combine_prompt(args.negative_prompt, negative_suffix)
@@ -2692,6 +2754,12 @@ def raw_signature(args, workflow_path: Path, prepared: Path, seed: int | None = 
         "chunk_manifest": root_relative(chunk_manifest) if chunk_manifest else "",
         "chunk_manifest_fingerprint": file_fingerprint(chunk_manifest) if chunk_manifest and chunk_manifest.exists() else None,
     }
+    if chunk_manifest and chunk_manifest.exists():
+        # A guide replaced by a new image at the same path leaves the manifest text unchanged,
+        # so the whole-run signature must also cover what the guides contain.
+        guide_digests = chunk_manifest_guide_digests(chunk_manifest)
+        if guide_digests:
+            signature["chunk_guide_digests"] = guide_digests
     # LTX speed options that change the render. Recorded only when on, so renders made
     # before they existed stay valid. The int8 attention kernel is deliberately absent:
     # it matches PyTorch attention to ~1e-4 and should not re-render finished chunks.
@@ -3248,9 +3316,23 @@ def _cut_in_overlap(ffmpeg: str, chunk: Path, overlap: int) -> int | None:
     best = int(np.argmax(diffs))
     others = np.delete(diffs, best)
     baseline = float(np.median(others)) if others.size else 0.0
-    if diffs[best] >= 18.0 and diffs[best] >= 6.0 * max(baseline, 1.0):
+    # A cut is one change far above every other one in the overlap. Fast action right before a cut (someone lunging
+    # at the camera, ~11 per frame, then a 33 cut) keeps the median high, so a jump 2.5x the largest other change counts too.
+    runner_up = float(others.max()) if others.size else 0.0
+    if diffs[best] >= 18.0 and (diffs[best] >= 6.0 * max(baseline, 1.0) or diffs[best] >= 2.5 * max(runner_up, 1.0)):
         return best + 1
     return None
+
+
+def _cut_source(chunk: Path) -> Path:
+    """Where to look for a cut in ``chunk``'s overlap: its prepared input (the original frames) when it sits beside the
+    render. LTX can smear a render's first frames while it settles from the previous shot, which hides the cut there,
+    and the stitch then dissolved those smeared frames in before the cut."""
+    if chunk.name.startswith("raw_"):
+        prepared = chunk.with_name("prepared_" + chunk.stem[len("raw_"):] + ".mkv")
+        if prepared.exists():
+            return prepared
+    return chunk
 
 
 def _same_codec_as_pieces(ffmpeg: str, source: Path, intermediate_profile: str) -> bool:
@@ -3334,7 +3416,7 @@ def stitch_chunks(ffmpeg: str, chunks: list[Path], ranges: list[tuple[int, int, 
                 next_start = ranges[index + 1][1]
                 overlap = min(end_frame, total_frames) - next_start
                 if overlap > 1 and next_start >= cursor:
-                    cut = _cut_in_overlap(ffmpeg, chunks[index + 1], overlap)
+                    cut = _cut_in_overlap(ffmpeg, _cut_source(chunks[index + 1]), overlap)
                     if cut is not None and next_start + cut > cursor:
                         print(f"Stitch chunk {index + 1}: source cut at frame {next_start + cut} inside the overlap; switching to chunk {index + 2} there", flush=True)
                         needed = min(needed, next_start + cut - cursor)
@@ -3970,6 +4052,31 @@ def main() -> int:
                     raw_chunks.append(chunk_raw)
                     effective_ranges.append((chunk_index, start_frame, end_frame))
                     continue
+                # The start guide must show the source frame this chunk starts on: the frame where the
+                # overlap with the previous chunk begins, not the previous chunk's last frame (which is
+                # overlap-1 frames later). A chunk already rendered with the old last-frame guide is
+                # still reused, so fixing this does not re-render every finished chunk; any chunk that
+                # renders from now on gets the matching frame.
+                if auto_guide and previous_raw is not None and effective_ranges and not uses_masked_pass(args):
+                    _, previous_start, previous_end = effective_ranges[-1]
+                    handoff_index = start_frame - previous_start
+                    if 0 <= handoff_index < (previous_end - previous_start) - 1:
+                        legacy_reusable = not args.force and resumable_output(chunk_raw, chunk_sig, video_like=chunk_prepared)
+                        if legacy_reusable:
+                            print(f"Chunk {chunk_index + 1}: rendered earlier with chunk {chunk_index}'s last frame as its start guide; reusing it", flush=True)
+                        else:
+                            try:
+                                handoff_guide = extract_handoff_frame_as_guide(previous_raw, chunk_dir, handoff_index)
+                            except Exception as exc:
+                                print(f"Warning: could not extract the hand-off frame from chunk {chunk_index}; using its last frame: {exc}", flush=True)
+                            else:
+                                guide_image = handoff_guide
+                                chunk_sig = raw_signature(args, workflow_path, chunk_prepared, chunk_seed, chunk_prompt_suffix, chunk_negative_suffix, guide_image, extra_guides, auto_guide)
+                                chunk_sig["auto_guide_previous_frame"] = handoff_index
+                                if chunk_mask_digest:
+                                    chunk_sig["frame_masks_digest"] = chunk_mask_digest
+                                    chunk_sig["frame_mask_mode"] = FRAME_MASK_MODE
+                                print(f"Chunk {chunk_index + 1}: start guide = chunk {chunk_index} frame {handoff_index} (source frame {start_frame}, this chunk's frame 0)", flush=True)
                 if not args.force and resumable_output(chunk_raw, chunk_sig, video_like=chunk_prepared):
                     print(f"Reuse raw Comfy chunk: {chunk_raw}", flush=True)
                     check = patch_check_masks(chunk_patch_masks(
@@ -4018,11 +4125,14 @@ def main() -> int:
                         args, chunk_prepared, start_frame, end_frame, generation_fps, source_fps, render_width, render_height,
                     ) if chunk_mask_digest else {}
                     check = patch_check_masks(args.chunk_frame_mask_videos)
+                    chunk_has_audio = video_has_audio(ffmpeg, chunk_prepared)
 
                     def render_ltx(seed: int) -> Path:
                         workflow = json.loads(workflow_path.read_text(encoding="utf-8-sig"))
                         prompt = patch_workflow(args, workflow, chunk_prepared, comfy_dir, chunk_prefix, prompt_text, negative_text, seed, guide_image, extra_guides, auto_guide)
-                        prompt = save_chunk_for_profile(prompt, args.output_node_id, args.intermediate_profile)
+                        prompt = save_chunk_for_profile(
+                            prompt, args.output_node_id, args.intermediate_profile, has_audio=chunk_has_audio,
+                        )
                         prompt_id = queue_prompt(args.comfy_url, prompt)
                         print(f"Queued ComfyUI prompt: {prompt_id}", flush=True)
                         history = wait_for_prompt(args.comfy_url, prompt_id, args.poll_seconds)

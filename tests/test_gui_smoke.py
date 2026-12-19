@@ -4319,6 +4319,114 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertEqual(read_rows[0]["end_frame"], "7")
         self.assertEqual(read_rows[1]["start_frame"], "7")
 
+    def test_shot_redetection_keeps_the_last_shot_when_the_section_end_moves(self) -> None:
+        with tempfile.TemporaryDirectory(dir=app.ROOT) as tmp_text:
+            folder = Path(tmp_text)
+            source = folder / "source.mp4"
+            manifest = folder / "shots.csv"
+            info = generate_references.VideoInfo(width=16, height=9, fps=24.0, frame_count=40, duration=40 / 24.0)
+            previous = [
+                generate_references.ReferenceRow(0, 0, 10, 4, 4 / 24.0, folder / "old_a.png", folder / "chosen_a.png"),
+                generate_references.ReferenceRow(1, 10, 30, 20, 20 / 24.0, folder / "old_b.png", folder / "chosen_b.png"),
+            ]
+            generate_references.write_manifest(manifest, source, previous, info)
+            _source, fields, rows = app.read_manifest_details(manifest)
+            rows[1]["prompt"] = "a red coat"
+            app.write_manifest_details(manifest, _source, fields, rows)
+
+            detected = [
+                generate_references.ReferenceRow(0, 0, 10, 5, 5 / 24.0, folder / "new_a.png", folder / "new_a_color.png"),
+                generate_references.ReferenceRow(1, 10, 40, 25, 25 / 24.0, folder / "new_b.png", folder / "new_b_color.png"),
+            ]
+            _previous_source, previous_fields, previous_rows = generate_references.read_manifest(manifest)
+            kept = generate_references.carry_over_rows(detected, previous_rows, info.fps)
+            generate_references.write_manifest(manifest, source, detected, info, kept, previous_fields)
+            _source, fields, rows = app.read_manifest_details(manifest)
+
+        self.assertEqual(list(kept), [0, 1])
+        self.assertEqual(rows[1]["prompt"], "a red coat")
+        self.assertEqual(Path(rows[1]["color_reference"]).name, "chosen_b.png")
+        self.assertEqual((rows[1]["start_frame"], rows[1]["end_frame"], rows[1]["selected_frame"]), ("10", "40", "20"))
+
+    def test_a_longer_section_keeps_its_old_cuts_and_detects_only_the_new_frames(self) -> None:
+        info = generate_references.VideoInfo(width=16, height=9, fps=24.0, frame_count=200, duration=200 / 24.0)
+        args = generate_references.build_parser().parse_args(["--source-video", "x.mp4"])
+        previous = [
+            {"start_frame": "0", "end_frame": "50", "selected_frame": "20"},
+            {"start_frame": "50", "end_frame": "90", "selected_frame": "70"},
+            {"start_frame": "90", "end_frame": "140", "selected_frame": "100"},
+        ]
+        # Re-detection on the re-render moved the first cut, found an extra one at 100 (well inside
+        # the old frames) and a real new one at 170, after the old end of 140.
+        detected = [generate_references.Shot(i, s, e, []) for i, (s, e) in enumerate([(0, 44), (44, 90), (90, 100), (100, 170), (170, 200)])]
+
+        shots = generate_references.keep_previous_cuts(detected, [], previous, info, args)
+        shorter = generate_references.keep_previous_cuts(detected, [], previous + [{"start_frame": "140", "end_frame": "260"}], info, args)
+
+        self.assertEqual([(shot.start_frame, shot.end_frame) for shot in shots], [(0, 50), (50, 90), (90, 170), (170, 200)])
+        self.assertIs(shorter, detected)
+
+    def test_moving_the_section_end_keeps_the_chunk_plan_and_its_guides(self) -> None:
+        sections = app.ROOT / "intermediate" / "source_sections"
+        plans = app.ROOT / "manifests" / "outpaint_chunks"
+        chunk_header = "chunk_index,start_frame,end_frame,seed,custom_seconds,guide_frames,auto_start_guide\n"
+        values = {"target_aspect": "16:9", "target_height": "720", "edge_left": "-10", "edge_right": "-10"}
+        crop = [10, 10, 0, 0]
+        old_clip = sections / "Zzarpend_0000000000_0000001000_high.mkv"
+        new_clip = sections / "Zzarpend_0000000000_0000002000_high.mkv"
+        other_start = sections / "Zzarpend_0000000500_0000001000_high.mkv"
+        def plan_for(clip: Path) -> Path:
+            return plans / f"{aid.outpaint_basename(clip.name, '16:9', 1280, 704, crop, False, 'chunks')}.csv"
+        old_plan, new_plan, other_plan = plan_for(old_clip), plan_for(new_clip), plan_for(other_start)
+        created = [old_clip, new_clip, other_start, old_plan, new_plan, other_plan]
+        source = f"intermediate/source_sections/{new_clip.name}"
+        try:
+            sections.mkdir(parents=True, exist_ok=True)
+            plans.mkdir(parents=True, exist_ok=True)
+            for clip in (old_clip, new_clip, other_start):
+                clip.write_bytes(b"")
+            guided = '0,0,480,42,13.013,"[{""frame_idx"": 9, ""image"": ""g.png""}]",true\n'
+            old_plan.write_text(chunk_header + guided, encoding="utf-8")
+            other_plan.write_text(chunk_header + guided, encoding="utf-8")
+            with (
+                mock.patch.object(server, "resolve_video_source", side_effect=lambda text: app.ROOT / text),
+                mock.patch.object(server, "outpaint_work_size_for_source", return_value=(1280, 704)),
+            ):
+                self.assertEqual(server.legacy_outpaint_chunk_manifests(source, values), [old_plan])
+                server.migrate_legacy_outpaint_chunk_manifest(source, values, new_plan)
+            self.assertEqual(new_plan.read_text(encoding="utf-8"), old_plan.read_text(encoding="utf-8"))
+        finally:
+            for path in created:
+                path.unlink(missing_ok=True)
+
+    def test_section_edges_snap_to_exact_frame_times(self) -> None:
+        fps = 24000 / 1001
+        # 35964 x 0.041708 is where a range input with a rounded step used to leave frame 35964.
+        self.assertEqual(server.snap_section_time("1499.986512", fps), "1499.998500")
+        self.assertEqual(server.snap_section_time("1499.9985", fps), "1499.998500")
+        self.assertEqual(server.snap_section_time(server.snap_section_time("1834.359548", fps), fps), "1834.374208")
+        for untouched in ("", "0", "not a time"):
+            self.assertEqual(server.snap_section_time(untouched, fps), untouched)
+        self.assertEqual(server.snap_section_time("12.3", 0.0), "12.3")
+
+    def test_moving_one_section_edge_leaves_the_other_edge_as_saved(self) -> None:
+        app.APP.settings["global"].update({"source": "input/example.mp4", "section_start": "300.172476", "section_end": "616.152284"})
+        with (
+            mock.patch.object(server, "video_metrics", return_value={"fps": 24000 / 1001}),
+            mock.patch.object(app.APP, "clear_derived_stage_inputs"),
+            mock.patch.object(app.APP, "hydrate_stage_inputs"),
+        ):
+            app.APP.update_settings("global", {"section_end": "700.0"})
+        self.assertEqual(app.APP.settings["global"]["section_start"], "300.172476")
+        self.assertEqual(app.APP.settings["global"]["section_end"], f"{round(700 * 24000 / 1001) * 1001 / 24000:.6f}")
+
+    def test_section_sliders_save_only_the_edge_that_moved(self) -> None:
+        scripts = Path(server.__file__).parent / "static" / "js"
+        actions = (scripts / "actions.js").read_text(encoding="utf-8")
+        overview = (scripts / "render-overview.js").read_text(encoding="utf-8")
+        self.assertNotIn("saveGlobalSection()", actions)
+        self.assertNotIn("'change', saveGlobalSection)", overview)
+
     def test_shot_redetection_keeps_edits_on_unchanged_shot_spans(self) -> None:
         with tempfile.TemporaryDirectory(dir=app.ROOT) as tmp_text:
             folder = Path(tmp_text)
@@ -5486,14 +5594,22 @@ class GuiSmokeTests(unittest.TestCase):
 
             with (
                 mock.patch.object(upscale_video.subprocess, "run") as run,
+                mock.patch.object(upscale_video, "count_video_packets", return_value=48),
+                mock.patch.object(upscale_video, "require_frames") as require,
                 mock.patch.object(upscale_video, "replace_with_retry") as replace,
             ):
+                run.return_value.stdout = "24000/1001\n"
                 upscale_video.mux_audio("ffmpeg", video_source, audio_source, output)
 
         expected_partial = output.with_suffix(output.suffix + ".mux.partial" + output.suffix)
         command = run.call_args.args[0]
         self.assertEqual(Path(command[-1]), expected_partial)
         self.assertNotEqual(Path(command[-1]), video_source)
+        # -shortest with stream copy dropped the video's last frame; the audio is trimmed to the video instead.
+        self.assertNotIn("-shortest", command)
+        self.assertEqual(command[command.index("-t") + 1], f"{48 * 1001 / 24000:.6f}")
+        self.assertLess(command.index("-t"), command.index(str(audio_source)))
+        require.assert_called_once_with("ffmpeg", expected_partial, 48, "The upscaled video with its audio")
         replace.assert_called_once_with(expected_partial, output, "Upscaled output")
 
     def test_write_manifest_details_skips_identical_content(self) -> None:
@@ -5708,6 +5824,20 @@ class GuiSmokeTests(unittest.TestCase):
 
             self.assertEqual(sig["extra_guides"][0]["image_fingerprint"]["sha256"], common.file_fingerprint(guide)["sha256"])
 
+            # The whole-run signature: a guide replaced by a new image at the same path (the
+            # manifest text unchanged) must still invalidate the stitched raw render.
+            manifest = folder / "chunks.csv"
+            manifest.write_text(
+                "chunk_index,start_frame,end_frame,guide_frames\n"
+                f"0,0,97,\"{json.dumps([{'frame_idx': 40, 'strength': 0.7, 'image': str(guide)}]).replace(chr(34), chr(34) * 2)}\"\n",
+                encoding="utf-8",
+            )
+            before = outpaint_video.raw_signature(args, workflow, prepared, chunk_manifest=manifest)
+            guide.write_bytes(b"a different guide")
+            after = outpaint_video.raw_signature(args, workflow, prepared, chunk_manifest=manifest)
+            self.assertEqual(before["chunk_manifest_fingerprint"]["sha256"], after["chunk_manifest_fingerprint"]["sha256"])
+            self.assertNotEqual(before, after)
+
     def test_outpaint_chunk_reused_when_identical_guides_move_folders(self) -> None:
         # A chunk rendered with guides outside ARP's folder, then recovered into imported/ (same
         # bytes, new path), was re-rendered because the signature compared guide paths.
@@ -5799,6 +5929,34 @@ class GuiSmokeTests(unittest.TestCase):
             changed_fingerprint = common.file_fingerprint(target)
             self.assertNotEqual(changed_fingerprint["sha256"], before["sha256"])
             self.assertFalse(common.signature_matches(next_chunk, {"guide_fingerprint": changed_fingerprint}))
+
+    def test_handoff_start_guide_is_the_overlap_start_frame_not_the_last(self) -> None:
+        import cv2
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp_text:
+            folder = Path(tmp_text)
+            previous_raw = folder / "raw_0000.mkv"
+            frames = [np.full((16, 16, 3), value, dtype=np.uint8) for value in (10, 40, 70, 100, 130)]
+            writer = cv2.VideoWriter(str(previous_raw), cv2.VideoWriter_fourcc(*"FFV1"), 24, (16, 16))
+            for frame in frames:
+                writer.write(frame)
+            writer.release()
+
+            # A 5-frame chunk followed by one that starts 3 frames in: the hand-off is frame 3.
+            guide = outpaint_video.extract_handoff_frame_as_guide(previous_raw, folder, 3)
+            self.assertEqual(int(cv2.imread(str(guide))[8, 8, 0]), 100)
+            last = outpaint_video.extract_last_frame_as_guide(previous_raw, folder)
+            self.assertEqual(int(cv2.imread(str(last))[8, 8, 0]), 130)
+
+            # Unchanged pixels keep the file (and so the resume fingerprint) as it was.
+            before = common.file_fingerprint(guide)
+            os.utime(previous_raw, ns=(guide.stat().st_mtime_ns + 1_000_000_000,) * 2)
+            again = outpaint_video.extract_handoff_frame_as_guide(previous_raw, folder, 3)
+            self.assertEqual(common.file_fingerprint(again), before)
+
+            with self.assertRaises(RuntimeError):
+                outpaint_video.extract_handoff_frame_as_guide(previous_raw, folder, 9)
 
     def test_openai_reference_command_requires_key_and_uses_selected_model(self) -> None:
         with tempfile.TemporaryDirectory(dir=app.ROOT) as tmp_text:
@@ -7371,6 +7529,7 @@ class GuiSmokeTests(unittest.TestCase):
             "target_height": "2160",
             "cq_finish": "seedvr2",
             "cq_base": "dev",
+            "cq_sampling": "karras",
             "cq_short_edge": "720",
             "cq_frame_rate": "retime",
             "cq_colour": "model",
@@ -7387,6 +7546,7 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertEqual(command[command.index("--method") + 1], "ltx25cq")
         self.assertEqual(command[command.index("--cq-finish") + 1], "seedvr2")
         self.assertEqual(command[command.index("--cq-base") + 1], "dev")
+        self.assertEqual(command[command.index("--cq-sampling") + 1], "karras")
         self.assertEqual(command[command.index("--cq-frame-rate") + 1], "retime")
         self.assertEqual(command[command.index("--cq-colour") + 1], "model")
         self.assertEqual(command[command.index("--cq-guide-strength") + 1], "0.9")
@@ -7741,6 +7901,39 @@ class GuiSmokeTests(unittest.TestCase):
         class_types = {node["class_type"] for node in prompt.values()}
         self.assertNotIn("LTXVConcatAVLatent", class_types)
 
+    def test_cq_karras_sampling_changes_the_sampler_and_only_its_own_identity(self) -> None:
+        def build(*extra: str) -> tuple[dict, dict]:
+            args = upscale_video.build_parser().parse_args(["--input", "input/example.mp4", "--method", "ltx25cq", *extra])
+            with tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "source.mp4"
+                source.write_bytes(b"video")
+                sent: dict = {}
+                with mock.patch.object(upscale_video, "resolve_path", return_value=Path(tmp)), \
+                        mock.patch.object(upscale_video, "ensure_ltx25_cq_enhancer_models"), \
+                        mock.patch.object(upscale_video, "wait_for_comfy"), \
+                        mock.patch.object(upscale_video, "ensure_node_types"), \
+                        mock.patch.object(upscale_video, "copy_to_comfy_input", return_value="source.mp4"), \
+                        mock.patch.object(upscale_video, "extract_output_files", return_value=[]), \
+                        mock.patch.object(upscale_video, "newest_comfy_output", return_value=source), \
+                        mock.patch.object(upscale_video, "queue_prompt_with_progress", side_effect=lambda _url, prompt, *_rest: sent.update(prompt)):
+                    (Path(tmp) / "main.py").write_text("", encoding="utf-8")
+                    upscale_video.cq_run(args, source, Path(tmp) / "out" / "partial.mp4", 1280, 704, 153)
+                    return sent, upscale_video.cq_signature(args, source, 1280, 704)
+
+        original, original_sig = build()
+        karras, karras_sig = build("--cq-sampling", "karras")
+
+        self.assertEqual(original["13"]["inputs"]["sampler_name"], "euler_ancestral")
+        self.assertEqual(original["14"]["class_type"], "ManualSigmas")
+        # Renders made before the choice existed carry no sampling entry and must stay reusable.
+        self.assertNotIn("sampling", original_sig)
+        self.assertEqual(karras["13"]["inputs"]["sampler_name"], "euler")
+        self.assertEqual(karras["14"], {
+            "class_type": "BasicScheduler",
+            "inputs": {"model": ["3", 0], "scheduler": "karras", "steps": 8, "denoise": 1.0},
+        })
+        self.assertEqual(karras_sig["sampling"], "karras")
+
     def test_cq_enhancer_dev_base_stacks_the_distilled_lora_at_half_strength(self) -> None:
         args = upscale_video.build_parser().parse_args(["--input", "input/example.mp4", "--method", "ltx25cq", "--cq-base", "dev"])
 
@@ -7795,6 +7988,41 @@ class GuiSmokeTests(unittest.TestCase):
                     self.assertEqual(upscale_video.cq_shot_cuts(args, Path("clip.mp4")), [40])
             args.shot_manifest = ""
             self.assertEqual(upscale_video.cq_shot_cuts(args, Path("clip.mp4")), [])
+
+    def test_cq_renders_straight_through_fade_marked_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_text:
+            manifest = Path(tmp_text) / "shots.csv"
+            args = upscale_video.build_parser().parse_args(
+                ["--input", "input/example.mp4", "--method", "ltx25cq", "--shot-manifest", str(manifest)])
+            with mock.patch.object(upscale_video, "video_info", return_value={"frames": 300, "fps": 24.0}):
+                manifest.write_text(
+                    "start_frame,end_frame,fade_to_next,crossfade_seconds\n"
+                    "0,40,true,1\n40,60,true,1\n60,200,false,\n200,300,false,\n", encoding="utf-8")
+                self.assertEqual(upscale_video.cq_shot_cuts(args, Path("clip.mp4")), [200])
+                # A shot with its own CQ render (here a skipped one) keeps its cuts.
+                manifest.write_text(
+                    "start_frame,end_frame,fade_to_next,crossfade_seconds,cq_skip\n"
+                    "0,40,true,1,\n40,60,true,1,true\n60,200,false,,\n200,300,false,,\n", encoding="utf-8")
+                self.assertEqual(upscale_video.cq_shot_cuts(args, Path("clip.mp4")), [40, 60, 200])
+
+    def test_cq_follows_fade_marked_fades_that_only_reach_dim_black(self) -> None:
+        # Shot 1 fades from 100 to the film's black of 17; shot 2 is that black; shot 3 is normal.
+        fade = [100.0 - 83.0 * n / 19 for n in range(20)]
+        brightness = [100.0] * 40 + fade + [17.0] * 20 + [100.0] * 20
+        unmarked = [{"start": 0, "end": 60}, {"start": 60, "end": 80}, {"start": 80, "end": 100}]
+        self.assertEqual(upscale_video.fade_follow_weights(brightness, unmarked), [1.0] * 100)
+        marked = [dict(unmarked[0], fade=True), *unmarked[1:]]
+        weights = upscale_video.fade_follow_weights(brightness, marked)
+        self.assertEqual(weights[:40], [1.0] * 40)
+        self.assertLess(weights[59], 0.05)
+        # The black tail fades with the shot before it rather than taking a full share.
+        self.assertTrue(all(weight < 0.05 for weight in weights[60:80]))
+        self.assertEqual(weights[80:], [1.0] * 20)
+        # A dim moment by a Fade mark that stays above FADE_DIM is still not a fade.
+        dim = [100.0] * 40 + [30.0] * 20 + [100.0] * 20
+        self.assertEqual(
+            upscale_video.fade_follow_weights(dim, [{"start": 0, "end": 60, "fade": True}, {"start": 60, "end": 80}]),
+            [1.0] * 80)
 
     def test_cq_frame_rate_never_resamples_footage_faster_than_30fps(self) -> None:
         args = upscale_video.build_parser().parse_args(["--input", "input/example.mp4", "--method", "ltx25cq"])
@@ -8408,6 +8636,78 @@ class GuiSmokeTests(unittest.TestCase):
         blue, green, red = (float(frames[36][..., channel].mean()) for channel in range(3))
         # The next shot keeps the upscale's own colour.
         self.assertGreater(red - blue, 100)
+
+    def test_cq_blend_weights_change_on_the_shot_boundary_frame(self) -> None:
+        # ffmpeg's blend numbers frames from 1; the weights must still switch exactly at the cut.
+        try:
+            ffmpeg = common.find_ffmpeg("")
+        except Exception:
+            self.skipTest("FFmpeg is not available")
+        import cv2
+
+        with tempfile.TemporaryDirectory() as tmp_text:
+            folder = Path(tmp_text)
+            source = folder / "dark_source.mp4"
+            upscaled = folder / "bright_upscale.mkv"
+            output = folder / "delivery.mp4"
+            subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x202020:s=64x48:r=24",
+                            "-frames:v", "48", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(source)], check=True)
+            subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0xE0E0E0:s=64x48:r=24",
+                            "-frames:v", "48", "-c:v", "ffv1", str(upscaled)], check=True)
+            shots = [
+                {"start": 0, "end": 24, "strength": 0.0, "fade": False, "crossfade_seconds": "", "luma_only": False},
+                {"start": 24, "end": 48, "strength": 1.0, "fade": False, "crossfade_seconds": "", "luma_only": False},
+            ]
+            upscale_video.blend_upscale_delivery(ffmpeg, source, upscaled, output, 64, 48, 24.0, shots, 1.0)
+            capture = cv2.VideoCapture(str(output))
+            means = []
+            while True:
+                ok, frame = capture.read()
+                if not ok:
+                    break
+                means.append(float(frame.mean()))
+            capture.release()
+        self.assertEqual(len(means), 48)
+        self.assertLess(means[0], 60)
+        self.assertLess(means[23], 60)
+        self.assertGreater(means[24], 180)
+        self.assertGreater(means[47], 180)
+
+    def test_cq_follows_fades_eases_the_cq_share_out_only_as_a_shot_fades_to_black(self) -> None:
+        import re
+
+        # Shot 1: normal brightness 100, then a fade to black over its last 20 frames.
+        fade = [100.0 * (1 - n / 19) for n in range(20)]
+        # Shot 2: a night scene, dark all through (25), which must keep its full share.
+        brightness = [100.0] * 40 + fade + [25.0] * 30
+        shots = [{"start": 0, "end": 60}, {"start": 60, "end": 90}]
+        weights = upscale_video.fade_follow_weights(brightness, shots)
+        self.assertEqual(weights[:40], [1.0] * 40)
+        self.assertEqual(weights[60:], [1.0] * 30)
+        self.assertLess(weights[59], 0.01)
+        self.assertTrue(all(a >= b for a, b in zip(weights[40:60], weights[41:60])))
+        expression = upscale_video.fade_follow_expression(weights)
+        self.assertNotEqual(expression, "1")
+        # The expression reproduces every weight within its tolerance (its segments evaluated in Python).
+        segments = re.findall(
+            r"if\(between\(N,(\d+),(\d+)\),(?:\(([-\d.]+)\+\(([-\d.]+)\)\*\(N-\d+\)/(\d+)\)|([-\d.]+)),", expression,
+        )
+        self.assertTrue(segments)
+        for frame, weight in enumerate(weights):
+            value = 1.0
+            for start, end, base, slope, span, constant in segments:
+                if int(start) <= frame <= int(end):
+                    value = float(constant) if constant else float(base) + float(slope) * (frame - int(start)) / int(span)
+                    break
+            self.assertAlmostEqual(value, weight, delta=upscale_video.FADE_TOLERANCE + 1e-4)
+        self.assertEqual(upscale_video.fade_follow_expression([1.0] * 10), "1")
+        # A lighting dip to 20% of normal that never nears black is not a fade: full share.
+        dip = [100.0] * 20 + [20.0] * 10 + [100.0] * 20
+        self.assertEqual(upscale_video.fade_follow_weights(dip, [{"start": 0, "end": 50}]), [1.0] * 50)
+        args = upscale_video.build_parser().parse_args(["--input", "a.mp4", "--method", "ltx25cq", "--cq-fade-follow"])
+        self.assertTrue(upscale_video.cq_fade_follow(args))
+        args = upscale_video.build_parser().parse_args(["--input", "a.mp4", "--method", "flashvsr", "--cq-fade-follow"])
+        self.assertFalse(upscale_video.cq_fade_follow(args))
 
     def test_cq_luma_only_is_a_shot_list_column_inheriting_the_cq_colour_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_text:

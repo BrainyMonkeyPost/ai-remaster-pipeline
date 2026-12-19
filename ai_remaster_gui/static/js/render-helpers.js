@@ -82,7 +82,7 @@ const FIELD_DESCRIPTIONS = {
   'stabilize.max_shift':
     'Caps horizontal and vertical correction at this many source pixels. Use 0 for no cap. The default prevents a bad match from making a very large jump.',
   'stabilize.max_angle':
-    'Caps rotational correction in degrees. Use 0 for no cap. Three degrees is enough for the stronger weave measured in the Berlin test without allowing extreme rotations.',
+    'Caps rotational correction in degrees. Use 0 for no cap. Three degrees covers strong gate weave in archival scans without allowing extreme rotations.',
   'stabilize.zoom':
     'Fixed safety crop used to hide transformed edges. Larger values reduce edge exposure but discard more of the frame. ARP deliberately avoids automatic zoom so the framing cannot pulse or unexpectedly crop far beyond this value.',
   'stabilize.scene_aware':
@@ -139,6 +139,25 @@ const FIELD_DESCRIPTIONS = {
     'Off: the composite comes out at the outpainting resolution, which is the usual way to keep working. On: the outpainted canvas is scaled up (or down) around the original source instead, so the source overlays it pixel for pixel at its native resolution, with any trim or extend taken into account. Only the generated sides are resampled; the source loses nothing but the re-encode. The feather width scales with the canvas.',
   'upscale.method':
     'FlashVSR is the fast refiner. SeedVR2 is a higher-quality one-step video restoration model with heavier VRAM requirements. LTX 2.5 uses a creative 2x Pixel Spatial Upscaler IC-LoRA. The CQ Enhancer is a strongly generative restoration pass at 720p, followed by one of the other upscalers; it can redraw faces. Preview identity-critical archival shots before a full run.',
+  'upscale.flashvsrplus_mode':
+    'FlashVSR+ runs outside ComfyUI in its own environment (tools/flashvsr_plus), untiled at the full target size. ' +
+    'Base is the quality model; Turbo swaps some attention layers for faster local attention.',
+  'upscale.flashvsrplus_chunk_seconds':
+    'Whole shots are grouped into chunks of up to this length, each saved as soon as it is finished. Stopping the stage, ' +
+    'or a crash, loses only the chunk in progress: running the stage again carries on from the next unfinished chunk. ' +
+    'Longer chunks mean fewer splits inside long shots but more work lost to a stop.',
+  'upscale.flashvsrplus_snap_to_cuts':
+    'Detect shot cuts once (cached) and join chunks only on cuts, so no shot loses its temporal context at a join. ' +
+    'A shot longer than a chunk is split into equal parts, crossfaded where they meet. Off: the film is split evenly, with crossfades.',
+  'upscale.flashvsrplus_blend_seconds':
+    'Where a long shot is split, both chunks render these frames (the later one after Overlap frames of warm-up) and ' +
+    'they are crossfaded, so the hand-over between the two renderings is gradual instead of a jump.',
+  'upscale.flashvsrplus_decode_every':
+    'Latents (4 frames each) decoded and saved per step. Larger is slightly faster but holds more frames in RAM.',
+  'upscale.flashvsrplus_cache_offload':
+    'auto keeps the attention cache on the GPU when it fits. Choose always if other programs hold VRAM and FlashVSR+ runs out of memory.',
+  'upscale.flashvsrplus_fast_encode':
+    'Encode finished frames with the faster working-codec setting. Only worth it if the CPU encoder, not the GPU, sets the pace.',
   'upscale.flashvsr_mode':
     'tiny = fastest, but its distilled decoder can smear fine motion such as lips. ' +
     'full = real VAE decoder with the best fidelity for faces and small movements, slowest. ' +
@@ -214,12 +233,16 @@ const FIELD_DESCRIPTIONS = {
     'The CQ Enhancer restores detail at its working size (720p) without enlarging the picture. This upscaler then takes the restored video to the target size, using its own settings below. Lanczos keeps exactly what CQ produced. None delivers CQ’s render at its working size, ignoring the target size.',
   'upscale.cq_base':
     'Distilled reuses the LTX 2.5 transformer ARP already has. Dev + distilled LoRA at 0.5 is the LoRA author’s own recipe and may look more natural, but downloads about 25 GB on first use.',
+  'upscale.cq_sampling':
+    'How the CQ Enhancer generates. Euler + Karras is the author’s updated V2 recipe (December 2026), meant to keep colour more neutral and closer to the source, so separately rendered chunks match better. Euler ancestral is the original V2 recipe. Changing this re-renders the CQ pass and the upscale after it.',
   'upscale.cq_short_edge':
     'Short edge of the frame the CQ Enhancer works at, snapped to LTX’s 32 px grid. The LoRA was made for 720; larger sizes take much longer and are untested.',
   'upscale.cq_frame_rate':
     'The LoRA expects 30 fps. Resample repeats frames to reach 30 fps, as the author’s workflow does. Retime plays the original frames at 30 fps, so motion looks faster to the model (25% faster for 24 fps footage). Either way every source frame comes back once, at the source frame rate.',
   'upscale.cq_colour':
     'CQ’s colour usually looks natural, but it can colourise black-and-white film and shift the hues of colour footage. Keep source colour takes only brightness detail from CQ and keeps the source’s colour, leaving colour to the Colorize stage. This is the default for every shot; each shot in Per-shot Upscale can override it. It is applied when the upscale is delivered, so changing it re-encodes the output but never re-renders CQ or the finishing upscaler.',
+  'upscale.cq_fade_follow':
+    'On near-black frames CQ can invent a fine cross-hatch lattice. With this on, each frame’s brightness is compared with its own shot’s normal brightness, and as a fade heads to black the CQ share eases to nothing (full share above 70% of normal, none below 15%), so fades darken exactly like the film and never show the lattice. Only a dark stretch that reaches near-black counts as a fade: lighting dips, dark moments and night scenes keep their full CQ. It is applied when the upscale is delivered, so changing it re-encodes the output but never re-renders CQ or the finishing upscaler.',
   'upscale.cq_guide_strength':
     'How strongly the source video conditions the CQ render. 100 is the author’s setting; lower values give the model more freedom to invent.',
   'upscale.cq_lora_strength':
@@ -432,6 +455,10 @@ function selectOptionLabel(key, option) {
   if (key === 'generation_fps' && option === '24-fast') return '24 fps fast (original frames only)';
   if (key === 'generation_fps' && option === 'source') return 'Source frame rate';
   if (key === 'method' && option === 'flashvsr') return 'FlashVSR';
+  if (key === 'method' && option === 'flashvsrplus') return 'FlashVSR+';
+  if (key === 'cq_finish' && option === 'flashvsrplus') return 'FlashVSR+';
+  if (key === 'flashvsrplus_mode' && option === 'base') return 'Base (quality)';
+  if (key === 'flashvsrplus_mode' && option === 'turbo') return 'Turbo (faster)';
   if (key === 'method' && option === 'seedvr2') return 'SeedVR2';
   if (key === 'method' && option === 'ltx25') return 'LTX 2.5 Pixel Spatial (2x IC-LoRA)';
   if (key === 'method' && option === 'ltx25cq') return 'LTX 2.5 CQ Enhancer (generative restore)';
@@ -440,6 +467,8 @@ function selectOptionLabel(key, option) {
   if (key === 'cq_finish' && option === 'ltx25') return 'LTX 2.5 Pixel Spatial (2x IC-LoRA)';
   if (key === 'cq_finish' && option === 'lanczos') return 'Lanczos resize (no AI)';
   if (key === 'cq_finish' && option === 'none') return 'None (keep CQ size)';
+  if (key === 'cq_sampling' && option === 'ancestral') return 'Euler ancestral (original V2 recipe)';
+  if (key === 'cq_sampling' && option === 'karras') return 'Euler + Karras, 8 steps (updated V2 recipe)';
   if (key === 'cq_base' && option === 'distilled') return 'Distilled (installed, faster)';
   if (key === 'cq_base' && option === 'dev') return 'Dev + distilled LoRA 0.5 (author recipe, +25 GB)';
   if (key === 'cq_colour' && option === 'model') return 'Use CQ’s colour';
@@ -454,6 +483,9 @@ function selectOptionLabel(key, option) {
   if (key === 'method' && option === 'openai') return 'OpenAI API (cloud)';
   if ((key === 'method' || key === 'colorization_method') && option === 'cmnet2') return 'CMNET2 (multi-reference)';
   if ((key === 'method' || key === 'colorization_method') && option === 'ltx') return 'LTX Colorizer (redraws brightness)';
+  if ((key === 'method' || key === 'colorization_method') && ['h3-fp8', 'h3-int8'].includes(option)) {
+    return `MiniMax H3 ${option.slice(3).toUpperCase()} (experimental)`;
+  }
   if ((key === 'method' || key === 'colorization_method') && option === 'colormnet') return 'ColorMNet (single reference)';
   if ((key === 'method' || key === 'colorization_method') && option === 'deepexemplar') return 'Deep Exemplar (single reference)';
   if (key === 'colorization_method' && option === 'openai') return 'OpenAI Cloud';

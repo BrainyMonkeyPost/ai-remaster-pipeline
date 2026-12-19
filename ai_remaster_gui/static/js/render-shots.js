@@ -274,6 +274,9 @@ function shotStageVisibleFields(st, s = {}) {
     const method = s.method || 'deepexemplar';
     if (method === 'openai') return st.fields.filter(field => common.has(field[0]) || cloud.has(field[0]));
     if (method === 'cmnet2') return st.fields.filter(field => common.has(field[0]));
+    if (['h3-fp8', 'h3-int8'].includes(method)) {
+      return st.fields.filter(field => common.has(field[0]) || field[0] === 'h3_license_confirmed');
+    }
     if (method === 'ltx') return st.fields.filter(field => (common.has(field[0]) && field[0] !== 'processing_height') || field[0].startsWith('ltx_'));
     if (method === 'colormnet') return st.fields.filter(field => common.has(field[0]) || legacyColorMNet.has(field[0]));
     if (method === 'deepexemplar') return st.fields.filter(field => common.has(field[0]) || deep.has(field[0]));
@@ -395,6 +398,9 @@ function colorizationMethodWarning(s) {
   if (s.method === 'cmnet2') {
     return '<div class="inline-warning">CMNET2 preloads every approved reference frame for each shot into permanent memory. It inherits ColorMNet\'s non-commercial CC BY-NC-SA 4.0 terms.</div>';
   }
+  if (['h3-fp8', 'h3-int8'].includes(s.method)) {
+    return '<div class="inline-warning">MiniMax H3 is experimental. It uses the grayscale video and timed colour references to redraw each shot. The initial download includes an approximately 21 GB transformer plus the shared text encoder, VAE and ControlNet. Check the <a href="https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MiniMax H3 license</a> before enabling it.</div>';
+  }
   if (!['colormnet', 'both'].includes(s.method)) return '';
   return '<div class="inline-warning">ColorMNet uses Reference 1 only. Its custom node reports a CC BY-NC-SA 4.0 license; use it only for non-commercial work unless you have separate rights.</div>';
 }
@@ -462,9 +468,7 @@ function shotBoundaryCard(context) {
   const mergeButton = row.can_merge_next
     ? `<button type="button" onclick="mergeShot(${jsArg(manifest)},${idx},this)">Merge Next</button>`
     : '';
-  const splitButton = row.can_split
-    ? `<button type="button" onclick="splitShot(${jsArg(manifest)},${idx},this)">Split</button>`
-    : '';
+  const splitButton = `<button type="button" data-shot-split ${row.can_split ? '' : 'hidden'} onclick="splitShot(${jsArg(manifest)},${idx},this)">Split</button>`;
 
   return `
     <article class="shot-card" data-shot-card-mode="shots" data-shot-card-index="${idx}">
@@ -517,7 +521,7 @@ function boundaryGeometry(row, edge) {
     frame,
     displayFrame: isStart ? frame : Math.max(0, frame - 1),
     min: isStart ? Math.max(0, Number(row.previous_start_frame ?? (Number(row.start_frame || 0) - 1)) + 1) : Number(row.start_frame || 0) + 1,
-    max: isStart ? Number(row.end_boundary_frame || (Number(row.end_frame || 0) + 1)) - 1 : Number(row.next_end_boundary_frame ?? (frame + 1)) - 1,
+    max: isStart ? Number(row.end_boundary_frame || (Number(row.end_frame || 0) + 1)) - 1 : Number(row.end_boundary_max_frame ?? frame),
     label: isStart ? 'Start' : 'End',
   };
 }
@@ -569,7 +573,9 @@ function colourSegmentCard(context) {
     ...expectedVideos,
   ].filter(Boolean);
   const colourVideo = candidateVideos.find(path => outputExists('colour', path)) || '';
-  const method = settings('colour').method || 'deepexemplar';
+  const projectMethod = settings('colour').method || 'deepexemplar';
+  // A shot can use its own colour method (e.g. one the project's method leaves grey); blank follows the Colour tab.
+  const method = row.colour_method || projectMethod;
   const status = enabled ? (colorReady ? `Ready for ${colorizationLabel(method)}` : 'Missing color reference') : 'Disabled in manifest';
 
   return `
@@ -587,9 +593,27 @@ function colourSegmentCard(context) {
         <label>Segment</label>
         <p class="shot-time">${esc(colorizationLabel(method))} uses this reference for the selected shot range.</p>
       </div>
+      ${shotColourMethodHtml(context.manifest, row, projectMethod)}
       ${method === 'ltx' ? ltxShotControlsHtml(context.manifest, row) : ''}
     </article>
   `;
+}
+
+// A shot's own colourisation method. The project's method still colours every other shot; OpenAI
+// sends one paid image edit per frame of the shot.
+function shotColourMethodHtml(manifest, row, projectMethod) {
+  if (projectMethod === 'openai' || projectMethod === 'both') return '';
+  const own = row.colour_method || '';
+  const options = [['', `Project method (${colorizationLabel(projectMethod)})`],
+    ...['deepexemplar', 'colormnet', 'cmnet2', 'ltx', 'openai'].filter(m => m !== projectMethod).map(m => [m, colorizationLabel(m)])];
+  return `
+    <div class="ltx-shot-controls">
+      <label for="shotColourMethod_${row.index}">Colour method for this shot</label>
+      <select id="shotColourMethod_${row.index}" onchange="saveShotColourMethod(${jsArg(manifest)},${row.index},this.value)">
+        ${options.map(([value, label]) => `<option value="${value}" ${value === own ? 'selected' : ''}>${esc(label)}</option>`).join('')}
+      </select>
+      ${own === 'openai' ? '<small>OpenAI Cloud sends one paid image edit per frame of this shot.</small>' : ''}
+    </div>`;
 }
 
 // A shot's own LTX Colorizer strength, and each reference frame's own guide strength. A blank
@@ -637,6 +661,8 @@ function colorizationLabel(method) {
   if (method === 'openai') return 'OpenAI Cloud';
   if (method === 'cmnet2') return 'CMNET2';
   if (method === 'ltx') return 'LTX Colorizer';
+  if (method === 'h3-fp8') return 'MiniMax H3 FP8';
+  if (method === 'h3-int8') return 'MiniMax H3 INT8';
   if (method === 'colormnet') return 'ColorMNet';
   if (method === 'both') return 'Deep Exemplar and ColorMNet';
   return 'Deep Exemplar';
@@ -763,6 +789,8 @@ function patchShotBoundaryCard(manifest, row) {
   if (!card) return false;
   const time = card.querySelector('.shot-time');
   if (time) time.textContent = `${row.start_label} to ${row.end_label}`;
+  const splitButton = card.querySelector('[data-shot-split]');
+  if (splitButton) splitButton.hidden = !row.can_split;
   const frames = shotThumbFrames(row);
   for (const edge of ['start', 'end']) {
     const geometry = boundaryGeometry(row, edge);

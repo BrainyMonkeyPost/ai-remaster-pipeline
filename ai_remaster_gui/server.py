@@ -65,9 +65,11 @@ from .project_io import (
 )
 from .process_utils import (
     count_lines_matching,
+    delivery_progress,
     download_eta_label,
     download_progress_status,
     first_int_after,
+    flashvsr_plus_progress,
     format_duration,
     install_progress_status,
     marker_progress_status,
@@ -114,6 +116,7 @@ from .references import (
     shot_views,
     update_shot_boundary,
     update_shot_fade,
+    shot_colour_methods,
 )
 from .file_dialogs import (
     applescript_quote,
@@ -129,6 +132,7 @@ from .file_dialogs import (
     remember_browse_dir,
 )
 from .console_log import ConsoleLog
+from .cpu_limit import cpu_limit_percent, limit_cpu_on_windows
 from .cloud import high_memory_gpu_types, stage_uses_runpod, stop_runpod_pod, wrap_runpod_command
 from .image_sequences import parse_image_paths, prepare_image_sequence, sequence_state
 from .lifecycle import (
@@ -243,7 +247,8 @@ import chunk_plan  # noqa: E402
 from outpaint_geometry import crop_box, source_placement  # noqa: E402
 import minimax_h3_outpaint as h3  # noqa: E402
 import wan_vace_outpaint as wan  # noqa: E402
-from dependency_manager import H3_LICENSE_REQUIRED  # noqa: E402
+from comfy_multi_gpu import ALLOCATION_ENV, parse_allocation  # noqa: E402
+from dependency_manager import H3_COLOR_MODELS, H3_LICENSE_REQUIRED  # noqa: E402
 from model_paths import resolve_comfy_model_path  # noqa: E402
 
 from . import state  # shared singleton registry; sibling modules read state.APP
@@ -585,6 +590,9 @@ class PipelineApp:
         """Pipe every worker line back to ARP promptly while keeping one process tree stoppable."""
         child_env = os.environ.copy()
         child_env["PYTHONUNBUFFERED"] = "1"
+        allocation = (getattr(self, "settings", None) or {}).get("execution", {}).get("gpu_allocation", "")
+        if allocation:
+            child_env[ALLOCATION_ENV] = allocation
         # Workers print shot descriptions and file names. Without an agreed encoding the reader
         # decodes with the Windows code page, and one curly quote (UTF-8 E2 80 9D) killed it
         # mid-run: the pipe filled and the worker hung on its next print.
@@ -595,6 +603,9 @@ class PipelineApp:
             "encoding": "utf-8",
             "errors": "replace",
             "bufsize": 1,
+            # No worker reads input, but the ffmpeg they launch polls stdin for keys. Inheriting ARP's
+            # console let one stray key ("c") park ffmpeg at its "Enter command:" prompt for 9 hours.
+            "stdin": subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
             "env": child_env,
@@ -952,6 +963,8 @@ class PipelineApp:
                 ("splitting upscaling into", 8, "Splitting into chunks"),
                 ("queueing flashvsr", 20, "Queueing FlashVSR in ComfyUI"),
                 ("queueing seedvr2", 20, "Queueing SeedVR2 in ComfyUI"),
+                ("detecting shot cuts so flashvsr+", 3, "Detecting shot cuts for chunk joins"),
+                ("chunk(s) to render", 9, "Loading FlashVSR+"),
                 ("queued comfyui prompt", 40, "Queued in ComfyUI"),
                 ("sending prompt nodes", 42, "Sending FlashVSR prompt"),
                 ("sending seedvr2 prompt nodes", 42, "Sending SeedVR2 prompt"),
@@ -1013,6 +1026,20 @@ class PipelineApp:
                     label = f"Upscale chunk {chunk['current']}/{chunk['total']} rendering in ComfyUI ({chunk['done']} done{tile_note}){eta}"
                 else:
                     label = f"Upscale chunk {chunk['current']}/{chunk['total']} ({chunk['done']} done{tile_note}){eta}"
+            plus = flashvsr_plus_progress(upscale_log)
+            if plus and percent < 94 and "stitching upscaled chunks" not in upscale_lower:
+                # The worker counts frames over the whole film (reused chunks included) and times
+                # only this run's rendering, so its ETA holds up after a resume.
+                percent = min(94, 10 + int(plus["fraction"] * 84))
+                label = (
+                    f"FlashVSR+ chunk {plus['chunk']} ({plus['frame']}/{plus['frames']} frames); "
+                    f"film {int(plus['done']):,}/{int(plus['total']):,} frames ({plus['percent']}%), "
+                    f"{plus['fps']} fps, ETA {plus['eta']}"
+                )
+            delivery = delivery_progress(upscale_log)
+            if delivery and "wrote upscaled video" not in upscale_lower:
+                percent = 98 if delivery["fraction"] >= 1 else min(97, 94 + int(delivery["fraction"] * 3))
+                label = f"Encoding delivery MP4: {int(delivery['done']):,}/{int(delivery['total']):,} frames" + (f", ETA {delivery['eta']}" if delivery.get("eta") else "")
             if cq_phase == "enhance":
                 percent = min(49, percent // 2)
                 label = "CQ enhance: " + label.replace("Upscale chunk", "chunk")
@@ -1107,6 +1134,12 @@ class PipelineApp:
         return payload
 
     def update_settings(self, stage: str, values: dict[str, str]) -> None:
+        if stage == "execution":
+            values = dict(values)
+            if "cpu_limit_percent" in values:
+                values["cpu_limit_percent"] = str(cpu_limit_percent(values["cpu_limit_percent"]))
+            if "gpu_allocation" in values:
+                _, values["gpu_allocation"] = parse_allocation(str(values["gpu_allocation"]))
         previous_source = self.settings.get("global", {}).get("source", "") if stage == "global" else ""
         if stage == "global" and "source" in values:
             if str(values.get("source", "")) != previous_source and "source_images" not in values:
@@ -1152,6 +1185,9 @@ class PipelineApp:
             if signature is not None:
                 with self.source_analysis_lock:
                     self.source_tone_default_keys.discard(source_analysis_key(signature))
+        if stage == "global" and {"section_start", "section_end"} & set(values) and str(values.get("source", previous_source)) == previous_source:
+            fps = float(video_metrics(resolve_video_source(previous_source)).get("fps") or 0) if previous_source else 0.0
+            values = {key: snap_section_time(value, fps) if key in {"section_start", "section_end"} else value for key, value in values.items()}
         self.settings.setdefault(stage, {}).update({key: str(value) for key, value in values.items()})
         # A changed setting may be the fix for the reason a phase would not start.
         if stage == "global":
@@ -1165,7 +1201,7 @@ class PipelineApp:
         elif stage == "global" and ({"cleanup", "stabilize", "colorize", "expand_outpaint", "upscale"} & set(values)):
             self.hydrate_stage_inputs("global")
         elif stage == "colour" and "method" in values:
-            if values.get("method") in {"deepexemplar", "colormnet", "cmnet2", "ltx", "openai"}:
+            if values.get("method") in {"deepexemplar", "colormnet", "cmnet2", "ltx", "openai", *H3_COLOR_MODELS}:
                 self.settings.setdefault("recomp", {})["colorization_method"] = str(values["method"])
             self.hydrate_stage_inputs("colour")
         elif stage == "recomp" and "colorization_method" in values:
@@ -1357,7 +1393,9 @@ class PipelineApp:
 
     def clear_overview(self) -> None:
         last_browse_dir = self.settings.get("global", {}).get("last_browse_dir", "")
+        execution = self.settings.get("execution", {})
         self.settings = default_settings(include_newest_source=False)
+        self.settings["execution"].update(execution)
         with self.source_analysis_lock:
             self.source_tone_default_keys.clear()
         if last_browse_dir:
@@ -1471,16 +1509,22 @@ class PipelineApp:
         reference images, and pointed at this clip. Its reference folders are copied too, so
         the two models' shot lists never edit or prune each other's images. Shot Detection then
         keeps every shot as long as the clip's length and the detection settings match.
+
+        Moving the section's end renames the clip the same way, so with no other model's list,
+        the list of the same section under its previous end is carried over. The shots fall on
+        the same frames; Shot Detection then finds the last shot's new length and keeps its edits.
         """
         current_text = manifest_for_outpainted(outpainted_text)
         current = resolve(current_text) if current_text else None
         if not current or current.exists():
             return ""
-        candidates = [
-            (resolve(other), resolve(manifest))
-            for other in other_model_outpaints(outpainted_text)
-            if (manifest := manifest_for_outpainted(other)) and resolve(manifest).is_file()
-        ]
+        def shot_lists(clips: list[str]) -> list[tuple[Path, Path]]:
+            return [
+                (resolve(other), resolve(manifest))
+                for other in clips
+                if (manifest := manifest_for_outpainted(other)) and resolve(manifest).is_file()
+            ]
+        candidates = shot_lists(other_model_outpaints(outpainted_text)) or shot_lists(self.same_start_section_outpaints())
         if not candidates:
             return ""
         other_clip, saved = max(candidates, key=lambda pair: pair[1].stat().st_mtime)
@@ -1504,8 +1548,20 @@ class PipelineApp:
         except OSError as exc:
             self.log.append(f"Could not carry the shot list {rel(saved)} over to {current_text}: {exc}")
             return ""
-        self.log.append(f"Carried the shot list and its reference images over from the other outpaint model: {rel(saved)} -> {current_text}")
+        self.log.append(f"Carried the shot list and its reference images over from the other outpaint: {rel(saved)} -> {current_text}")
         return current_text
+
+    def same_start_section_outpaints(self) -> list[str]:
+        """This outpaint as named for the section under another end time, for every model."""
+        source = self.outpaint_source_for()
+        if not source:
+            return []
+        values = self.settings.get("outpaint", {})
+        clips: list[str] = []
+        for section in section_clips_with_same_start(resolve_video_source(source)):
+            clip = outpaint_output_for(rel(section), values.get("target_aspect", "16:9"), values.get("target_height", "720"))
+            clips.extend((clip, *other_model_outpaints(clip)))
+        return clips
 
     def clear_derived_stage_inputs(self) -> None:
         for stage_key, keys in {
@@ -1690,7 +1746,7 @@ class PipelineApp:
             return ""
         values = self.settings.get("outpaint", {})
         clip = outpaint_output_for(source, values.get("target_aspect", "16:9"), values.get("target_height", "720"))
-        for candidate in (clip, *other_model_outpaints(clip)):
+        for candidate in (clip, *other_model_outpaints(clip), *self.same_start_section_outpaints()):
             manifest = manifest_for_outpainted(candidate)
             if manifest and resolve(manifest).is_file():
                 return manifest
@@ -1992,6 +2048,14 @@ class PipelineApp:
             add(["--output", output])
         add(["--processing-height", values.get("processing_height", "source")])
         add(["--intermediate-profile", canonical_intermediate_profile(self.settings.get("cloud", {}).get("intermediate_format"))])
+        # Shots with their own colour method run that method too, so it needs its settings as well.
+        for shot_method in [method, *shot_colour_methods(values.get("manifest", ""), method)]:
+            add(self._colour_method_args(config, values, shot_method))
+        return cmd
+
+    def _colour_method_args(self, config: dict[str, str], values: dict[str, str], method: str) -> list[str]:
+        cmd: list[str] = []
+        add = cmd.extend
         if method == "openai":
             reference_settings = self.settings.get("references", {})
             add(["--api-key", reference_settings.get("openai_api_key", "")])
@@ -2008,6 +2072,11 @@ class PipelineApp:
             add(["--ltx-lora-strength", values.get("ltx_lora_strength", "1") or "1"])
             add(["--ltx-reference-strength", values.get("ltx_reference_strength", "1") or "1"])
             add_bool_flags(cmd, values, ("ltx_describe",), default="true")
+            return cmd
+        if method in H3_COLOR_MODELS:
+            add(["--comfy-dir", comfy_dir_for(config), "--comfy-url", comfy_url_for(config), "--comfy-output-root", comfy_output_root_for(config)])
+            if is_true(values, "h3_license_confirmed") or is_true(self.settings.get("outpaint", {}), "h3_license_confirmed"):
+                add(["--h3-license-confirmed"])
             return cmd
         if method == "cmnet2":
             add(["--cmnet2-dir", str(ROOT / "vendor" / "cmnet2")])
@@ -2180,6 +2249,14 @@ class PipelineApp:
         if (
             stage_key == "outpaint"
             and self.settings.get("outpaint", {}).get("outpaint_model") == "h3"
+            and not is_true(self.settings.get("outpaint", {}), "h3_license_confirmed")
+        ):
+            return False, H3_LICENSE_REQUIRED
+        colour_values = self.settings.get("colour", {})
+        if (
+            stage_key == "colour"
+            and colour_values.get("method") in H3_COLOR_MODELS
+            and not is_true(colour_values, "h3_license_confirmed")
             and not is_true(self.settings.get("outpaint", {}), "h3_license_confirmed")
         ):
             return False, H3_LICENSE_REQUIRED
@@ -2537,6 +2614,15 @@ class PipelineApp:
         add(["--flashvsr-sparse-ratio", values.get("flashvsr_sparse_ratio") or "2.0"])
         add(["--flashvsr-kv-ratio", values.get("flashvsr_kv_ratio") or "3.0"])
         add(["--flashvsr-seed", values.get("flashvsr_seed", "0")])
+        add(["--flashvsrplus-mode", "turbo" if values.get("flashvsrplus_mode") == "turbo" else "base"])
+        add(["--flashvsrplus-seed", values.get("flashvsrplus_seed") or "1"])
+        add(["--flashvsrplus-temporal-compression", values.get("flashvsrplus_temporal_compression") or "4"])
+        add(["--flashvsrplus-chunk-seconds", values.get("flashvsrplus_chunk_seconds") or "30"])
+        add(["--flashvsrplus-blend-seconds", values.get("flashvsrplus_blend_seconds") or "1"])
+        add(["--flashvsrplus-decode-every", values.get("flashvsrplus_decode_every") or "8"])
+        add(["--flashvsrplus-cache-offload", values.get("flashvsrplus_cache_offload") or "auto"])
+        add_bool_flags(cmd, values, ("flashvsrplus_color_fix", "flashvsrplus_snap_to_cuts"), "true")
+        add_bool_flags(cmd, values, ("flashvsrplus_fast_encode",))
         add(["--seedvr2-model", values.get("seedvr2_model", "seedvr2_ema_3b_fp8_e4m3fn.safetensors")])
         add(["--seedvr2-batch-size", values.get("seedvr2_batch_size", "5")])
         add(["--seedvr2-color-correction", values.get("seedvr2_color_correction", "wavelet")])
@@ -2555,9 +2641,11 @@ class PipelineApp:
         if method == "ltx25cq":
             add(["--cq-finish", upscale_cq_finish(values)])
             add(["--cq-base", "dev" if values.get("cq_base") == "dev" else "distilled"])
+            add(["--cq-sampling", "karras" if values.get("cq_sampling") == "karras" else "ancestral"])
             add(["--cq-short-edge", values.get("cq_short_edge") or "720"])
             add(["--cq-frame-rate", "retime" if values.get("cq_frame_rate") == "retime" else "resample"])
             add(["--cq-colour", "source" if values.get("cq_colour") == "source" else "model"])
+            add_bool_flags(cmd, values, ("cq_fade_follow",))
             add(["--cq-guide-strength", str(float(values.get("cq_guide_strength", "100") or 100) / 100.0)])
             add(["--cq-lora-strength", values.get("cq_lora_strength") or "1.0"])
             add(["--cq-chunk-seconds", values.get("cq_chunk_seconds") or "15"])
@@ -3439,8 +3527,8 @@ def upscale_target_size(values: dict[str, str]) -> tuple[int, int]:
     return max(2, width), max(2, height)
 
 
-UPSCALE_METHODS = {"flashvsr", "seedvr2", "ltx25", "ltx25cq"}
-CQ_FINISH_METHODS = {"flashvsr", "seedvr2", "ltx25", "lanczos", "none"}
+UPSCALE_METHODS = {"flashvsr", "flashvsrplus", "seedvr2", "ltx25", "ltx25cq"}
+CQ_FINISH_METHODS = {"flashvsr", "flashvsrplus", "seedvr2", "ltx25", "lanczos", "none"}
 
 
 def upscale_cq_finish(values: dict[str, str]) -> str:
@@ -3670,13 +3758,41 @@ def outpaint_chunk_manifest_for(source_text: str, values: dict[str, str]) -> str
     return rel(ROOT / "manifests" / "outpaint_chunks" / aid.outpaint_name(source.name, aspect, width, height, crop, black, "chunks", "csv"))
 
 
+def snap_section_time(value: object, fps: float) -> object:
+    """A section edge moved to the exact time of its nearest frame; anything else is left alone."""
+    try:
+        seconds = float(str(value))
+        return f"{round(seconds * fps) / fps:.6f}" if seconds > 0 and fps > 0 else value
+    except (ValueError, OverflowError):
+        return value
+
+
+def section_clips_with_same_start(source: Path) -> list[Path]:
+    """Other section clips of this source that start at the same time, newest first.
+
+    Only their end differs, so a frame number means the same picture in each of them, and work
+    keyed on one clip's name (guide frames, shot lists) still applies to the others.
+    """
+    pattern = re.compile(r"(.+)_(\d{10})_\d{10}_(?:low|medium|high|lossless)\.mkv")
+    match = pattern.fullmatch(source.name)
+    if not match or source.parent.name != "source_sections" or not source.parent.is_dir():
+        return []
+    stem, start = match.group(1), match.group(2)
+    clips = []
+    for path in source.parent.iterdir():
+        other = pattern.fullmatch(path.name)
+        if other and path.name != source.name and other.group(1) == stem and other.group(2) == start:
+            clips.append(path)
+    return sorted(clips, key=lambda path: path.stat().st_mtime, reverse=True)
+
+
 def legacy_outpaint_chunk_manifests(source_text: str, values: dict[str, str]) -> list[Path]:
     """Chunk plans for this source and geometry that were saved under older names.
 
-    The plan's name hashes its identity, so an identity version bump or the 2026-09-15 rename of
-    section clips (``<stem>_<range>.mp4`` became ``<stem>_<range>_<profile>.mkv``) gives the same
-    plan a new name, and its guide frames appear to vanish. Edited plans come first, then the
-    newest.
+    The plan's name hashes its identity, so an identity version bump, the 2026-09-15 rename of
+    section clips (``<stem>_<range>.mp4`` became ``<stem>_<range>_<profile>.mkv``) or moving the
+    section's end gives the same plan a new name, and its guide frames appear to vanish. Edited
+    plans come first, then the newest.
     """
     if not source_text:
         return []
@@ -3689,6 +3805,7 @@ def legacy_outpaint_chunk_manifests(source_text: str, values: dict[str, str]) ->
     section = re.fullmatch(r"(.+_\d{10}_\d{10})_(?:low|medium|high|lossless)\.mkv", source.name)
     if section and source.parent.name == "source_sections":
         source_names.append(f"{section.group(1)}.mp4")
+    source_names.extend(clip.name for clip in section_clips_with_same_start(source))
     basenames: list[str] = []
     for name in source_names:
         basenames.append(aid.outpaint_basename(name, aspect, width, height, crop, black, "chunks"))
@@ -3936,6 +4053,12 @@ def outpaint_chunks_state(settings: dict) -> dict:
             "guides": guides,
             "auto_start_guide_available": bool(previous_raw and previous_raw.exists()),
             "auto_start_guide_source_index": chunk_index - 1 if previous_raw and previous_raw.exists() else None,
+            # The previous chunk's frame that shows this chunk's first source frame (where the
+            # overlap starts): the frame outpaint_video.py hands over as the start guide.
+            "auto_start_guide_frame": (
+                int(row["start_frame"]) - int(rows[chunk_index - 1]["start_frame"])
+                if chunk_index > 0 and (chunk_index - 1) < len(rows) else None
+            ),
             "source_start_preview": "",
             "source_middle_preview": "",
             "source_end_preview": "",
@@ -3954,7 +4077,14 @@ def outpaint_chunk_preview(settings: dict, chunk_index: int, kind: str, position
     if row is None:
         raise IndexError(f"Outpaint chunk not found: {chunk_index + 1}")
 
-    position = position if position in {"start", "middle", "end"} else "middle"
+    # "handoff:<n>" = frame n of this chunk's raw render (the start guide the next chunk gets).
+    handoff_frame = None
+    if kind == "raw" and position.startswith("handoff:"):
+        try:
+            handoff_frame = max(0, int(position.split(":", 1)[1]))
+        except ValueError:
+            handoff_frame = None
+    position = position if position in {"start", "middle", "end"} else ("end" if handoff_frame is not None else "middle")
     fps = max(1.0, float(row.get("fps", 24) or 24))
     start_seconds = float(row.get("start", 0.0) or 0.0)
     end_seconds = float(row.get("end", start_seconds) or start_seconds)
@@ -3990,6 +4120,10 @@ def outpaint_chunk_preview(settings: dict, chunk_index: int, kind: str, position
             raw_offset = max(0.0, raw_duration - (1.0 / raw_fps)) if raw_is_chunk else start_seconds + offset
         else:
             raw_offset = raw_duration / 2 if raw_is_chunk else start_seconds + offset
+        if handoff_frame is not None and raw_is_chunk:
+            # Mid-frame time so the seek lands on exactly that frame.
+            raw_offset = min(max(0.0, raw_duration - 0.5 / raw_fps), (handoff_frame + 0.5) / raw_fps)
+            position = f"handoff{handoff_frame}"
         try:
             raw_identity = f"{raw.stat().st_mtime_ns}_{raw.stat().st_size}"
         except OSError:
@@ -4237,8 +4371,15 @@ APP.normalize_loaded_source_state()
 def main() -> int:
     os.chdir(ROOT)
     install_shutdown_handlers()
-    if os.environ.get("AI_REMASTER_NO_COMFY_AUTOSTART") != "1":
-            start_comfy_if_needed()
+    autostart_comfy = os.environ.get("AI_REMASTER_NO_COMFY_AUTOSTART") != "1"
+    limit = 100
+    if os.name == "nt":
+        try:
+            limit = cpu_limit_percent(APP.settings.get("execution", {}).get("cpu_limit_percent", "100"))
+        except ValueError as exc:
+            APP.log.append(str(exc))
+    if autostart_comfy and limit == 100:
+        start_comfy_if_needed()
     host = "127.0.0.1"
     requested_port = int(os.environ.get("AI_REMASTER_GUI_PORT", "8765"))
     server = create_server(host, requested_port)
@@ -4246,6 +4387,15 @@ def main() -> int:
     print(f"AI Remaster GUI {APP_VERSION} running at {url}")
     if os.environ.get("AI_REMASTER_NO_BROWSER") != "1":
         webbrowser.open(url)
+    if limit < 100:
+        # Open the browser first so a newly launched browser stays outside ARP's job.
+        try:
+            limit_cpu_on_windows(limit)
+            APP.log.append(f"Windows CPU limit: {limit}% shared by ARP and the workers it starts.")
+        except OSError as exc:
+            APP.log.append(f"Could not apply the Windows CPU limit of {limit}%. Local processing will run uncapped: {exc}")
+        if autostart_comfy:
+            start_comfy_if_needed()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
