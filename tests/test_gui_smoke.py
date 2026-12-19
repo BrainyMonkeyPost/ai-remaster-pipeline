@@ -1262,6 +1262,26 @@ class GuiSmokeTests(unittest.TestCase):
             app.APP.running_stage_key, app.APP.running_stage = "", ""
         self.assertIn("Running Shot Detection 30%: Detecting shots", label)
 
+    def test_audio_track_stops_on_missing_music_checkpoint_before_fetching_sfx_models(self) -> None:
+        calls: list[tuple[bool, bool]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "clip.mp4"
+            source.write_bytes(b"x")
+            args = create_audio_track.build_parser().parse_args([
+                "--input", str(source), "--output", str(Path(tmp) / "out.mp4"),
+                "--comfy-dir", str(Path(tmp) / "comfy"), "--music", "--sfx", "--ollama-vision-model", "none",
+            ])
+            with (
+                mock.patch.object(create_audio_track, "resolve_captioner", return_value=None),
+                mock.patch.object(create_audio_track, "resumable_output", return_value=False),
+                mock.patch.object(create_audio_track, "video_info", return_value={"duration": 5.0, "width": 64, "height": 64, "fps": 25.0}),
+                mock.patch.object(create_audio_track, "find_ffmpeg", return_value="ffmpeg"),
+                mock.patch.object(create_audio_track, "ensure_audio_models", side_effect=lambda _dir, music, sfx: calls.append((music, sfx))),
+            ):
+                with self.assertRaisesRegex(FileNotFoundError, "Stable Audio checkpoint is missing"):
+                    create_audio_track.run(args)
+        self.assertEqual(calls, [(True, False)])
+
     def test_run_all_skips_stages_that_are_up_to_date(self) -> None:
         class DoneProcess:
             returncode = 0
