@@ -18,6 +18,9 @@ venv/
 /tools/ComfyUI/
 /tools/ComfyUI_windows_portable/
 /tools/TransNetV2/
+/tools/uv/
+/tools/python/
+/tools/git/
 /models/
 
 # Runtime media and generated outputs

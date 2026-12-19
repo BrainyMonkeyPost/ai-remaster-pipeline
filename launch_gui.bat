@@ -1,6 +1,7 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 set "ROOT=%~dp0"
+if exist "%ROOT%tools\git\cmd\git.exe" set "PATH=%ROOT%tools\git\cmd;%PATH%"
 set "ARP_VERSION=0.0.0"
 if exist "%ROOT%VERSION" set /p ARP_VERSION=<"%ROOT%VERSION"
 set "ARP_COMMIT=unknown"
