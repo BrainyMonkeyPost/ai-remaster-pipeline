@@ -481,10 +481,14 @@ def run(args: argparse.Namespace) -> int:
 
     ffmpeg = find_ffmpeg(args.ffmpeg)
     comfy_dir = resolve_path(args.comfy_dir)
-    ensure_audio_models(comfy_dir, music=bool(args.music), sfx=bool(args.sfx))
     if args.music:
+        # Fetch and check the music models first: the Stable Audio checkpoint is gated, and a
+        # missing one should stop the run before gigabytes of SFX models are downloaded.
+        ensure_audio_models(comfy_dir, music=True, sfx=False)
         ensure_music_checkpoint_file(comfy_dir, args.music_checkpoint)
         ensure_music_text_encoder_file(comfy_dir, args.music_text_encoder)
+    if args.sfx:
+        ensure_audio_models(comfy_dir, music=False, sfx=True)
     print("Waiting for ComfyUI", flush=True)
     wait_for_comfy(args.comfy_url, timeout_seconds=180, poll_seconds=args.poll_seconds)
 

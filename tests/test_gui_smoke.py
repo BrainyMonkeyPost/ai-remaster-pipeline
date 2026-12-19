@@ -1193,6 +1193,95 @@ class GuiSmokeTests(unittest.TestCase):
         run_stage.assert_called_once_with("outpaint")
         self.assertIn("Whole remaster stopped before Outpainting", app.APP.log[-1])
 
+    def test_section_covering_whole_source_is_not_trimmed(self) -> None:
+        settings = {"global": {"source": "input/example.mp4", "section_start": "0", "section_end": "853.480"}}
+        metrics = {"duration": 853.48, "fps": 25.0}
+        with (
+            mock.patch.object(media, "resolve_video_source", return_value=mock.Mock(is_file=lambda: True)),
+            mock.patch.object(media, "video_metrics", return_value=metrics),
+        ):
+            self.assertFalse(media.source_section_is_active(settings))
+            self.assertEqual(media.pipeline_source_text(settings), "input/example.mp4")
+            settings["global"]["section_end"] = "853.45"
+            self.assertFalse(media.source_section_is_active(settings), "within one frame of the end")
+            settings["global"]["section_end"] = "600"
+            self.assertTrue(media.source_section_is_active(settings))
+            settings["global"].update({"section_start": "10", "section_end": "853.480"})
+            self.assertTrue(media.source_section_is_active(settings))
+
+    def test_click_on_phase_waits_for_section_trim_instead_of_reporting_missing_video(self) -> None:
+        app.APP.settings["global"].update({"source": "input/example.mp4", "section_start": "0", "section_end": "5"})
+        app.APP.stage_errors.clear()
+        pending = {"pending": True, "percent": 46, "label": "Trimming source section", "error": ""}
+        with (
+            mock.patch.object(server, "source_section_is_active", return_value=True),
+            mock.patch.object(server, "source_section_job_state", return_value=pending),
+            mock.patch.object(app.APP, "soundtrack_enabled", return_value=True),
+            mock.patch.object(app.APP, "cleanup_enabled", return_value=False),
+            mock.patch.object(app.APP, "stabilize_enabled", return_value=False),
+        ):
+            ok, message = app.APP.run_stage("audio")
+        self.assertFalse(ok)
+        self.assertIn("Trimming the selected source section first (46%)", message)
+        self.assertNotIn("No finished video", message)
+        self.assertEqual(app.APP.stage_errors.get("audio"), message)
+
+    def test_phase_that_could_not_start_shows_why_on_its_progress_bar(self) -> None:
+        stages = tuple(stage for stage in app.STAGES if stage.key == "audio")
+        app.APP.stage_errors = {"audio": "Enable Create Music and/or Create Sound Effects on the Audio tab."}
+        try:
+            with (
+                mock.patch.object(app.APP, "active_stages", return_value=stages),
+                mock.patch.object(app.APP, "progress", return_value=[{"stage": stages[0].title, "status": "Waiting", "latest": ""}]),
+                mock.patch.object(server, "source_section_trim_progress", return_value={}),
+            ):
+                row = app.APP.phase_progress()["stages"][0]
+            self.assertTrue(row["label"].startswith("Could not start: Enable Create Music"))
+            with (
+                mock.patch.object(app.APP, "active_stages", return_value=stages),
+                mock.patch.object(app.APP, "progress", return_value=[{"stage": stages[0].title, "status": "Waiting", "latest": ""}]),
+                mock.patch.object(server, "source_section_trim_progress", return_value={"percent": 40, "label": "Trimming source section (14:13)"}),
+            ):
+                row = app.APP.phase_progress()["stages"][0]
+            self.assertEqual(row["percent"], 40)
+            self.assertIn("Trimming source section", row["label"])
+        finally:
+            app.APP.stage_errors = {}
+
+    def test_top_bar_names_a_running_phase_that_is_not_ticked(self) -> None:
+        stages = tuple(stage for stage in app.STAGES if stage.key == "audio")
+        app.APP.running_stage_key, app.APP.running_stage = "shots", "Shot Detection"
+        try:
+            with (
+                mock.patch.object(app.APP, "active_stages", return_value=stages),
+                mock.patch.object(app.APP, "progress", return_value=[{"stage": stages[0].title, "status": "Waiting", "latest": ""}]),
+                mock.patch.object(app.APP, "estimate_running_progress", return_value={"percent": 30, "label": "Detecting shots"}),
+            ):
+                label = app.APP.phase_progress()["global"]["label"]
+        finally:
+            app.APP.running_stage_key, app.APP.running_stage = "", ""
+        self.assertIn("Running Shot Detection 30%: Detecting shots", label)
+
+    def test_audio_track_stops_on_missing_music_checkpoint_before_fetching_sfx_models(self) -> None:
+        calls: list[tuple[bool, bool]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "clip.mp4"
+            source.write_bytes(b"x")
+            args = create_audio_track.build_parser().parse_args([
+                "--input", str(source), "--output", str(Path(tmp) / "out.mp4"),
+                "--comfy-dir", str(Path(tmp) / "comfy"), "--music", "--sfx", "--ollama-vision-model", "none",
+            ])
+            with (
+                mock.patch.object(create_audio_track, "resolve_captioner", return_value=None),
+                mock.patch.object(create_audio_track, "resumable_output", return_value=False),
+                mock.patch.object(create_audio_track, "video_info", return_value={"duration": 5.0, "width": 64, "height": 64, "fps": 25.0}),
+                mock.patch.object(create_audio_track, "find_ffmpeg", return_value="ffmpeg"),
+                mock.patch.object(create_audio_track, "ensure_audio_models", side_effect=lambda _dir, music, sfx: calls.append((music, sfx))),
+            ):
+                with self.assertRaisesRegex(FileNotFoundError, "Stable Audio checkpoint is missing"):
+                    create_audio_track.run(args)
+        self.assertEqual(calls, [(True, False)])
+
     def test_run_all_skips_stages_that_are_up_to_date(self) -> None:
         class DoneProcess:
             returncode = 0

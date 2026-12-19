@@ -216,6 +216,8 @@ from .media import (
     source_section_job_state,
     source_section_output_for,
     source_section_state,
+    source_section_trim_progress,
+    stop_source_section_trims,
     source_info_cached,
     source_monochrome,
     source_monochrome_cached,
@@ -444,6 +446,11 @@ class PipelineApp:
         self.running_reference_manifest = ""
         self.running_reference_index: int | None = None
         self.run_started_at = 0.0
+        # Why the last attempt at a phase did not start, shown on its progress bar until it
+        # runs again; otherwise a refused Run Whole Remaster only reached the log.
+        self.stage_errors: dict[str, str] = {}
+        self.run_all_cancel = threading.Event()
+        self.run_all_thread: threading.Thread | None = None
         # The composite's frame count is announced once, before thousands of ffmpeg
         # status lines push it out of the log window the estimator reads, so remember
         # it for the rest of the run.
@@ -683,13 +690,25 @@ class PipelineApp:
         completed = 0.0
         active_label = ""
         active = self.active_stages()
+        trim = {} if self.running_stage_key else source_section_trim_progress(self.settings)
+        stage_errors = dict(self.stage_errors)
         for stage in active:
             title = stage.title
             latest = next((item["latest"] for item in self.progress() if item["stage"] == title), "")
+            error = stage_errors.get(stage.key, "")
             if self.running_stage_key == stage.key and current:
                 percent = current["percent"]
                 label = current["label"]
                 active_label = label
+            elif trim and not latest:
+                # Every phase starts from the section clip, so its trim is the first phase's work.
+                percent = trim["percent"]
+                label = f"{trim['label']} (before this phase can start)"
+                active_label = label
+                trim = {}
+            elif error and self.running_stage_key != stage.key:
+                percent = 100 if latest else 0
+                label = f"Could not start: {error}"
             elif latest:
                 percent = 100
                 label = "Ready"
@@ -700,6 +719,13 @@ class PipelineApp:
             stages.append({"key": stage.key, "stage": title, "percent": percent, "label": label})
         global_percent = int(round((completed / max(1, len(active))) * 100))
         global_label = f"{global_percent}% complete"
+        if not active_label and self.running_stage_key and self.running_stage_key not in {stage.key for stage in active}:
+            # A phase outside the ticked ones (a tab's own Run button) has no bar of its own, so
+            # name it here; otherwise every other Run is refused with no visible reason.
+            running_title = self.running_stage or self.running_stage_key
+            detail = current.get("label", "") if current else ""
+            percent_text = f" {current['percent']}%" if current else ""
+            active_label = f"Running {running_title}{percent_text}" + (f": {detail}" if detail and detail != running_title else "")
         if active_label:
             global_label = f"{global_label} - {active_label}"
         return {"global": {"percent": global_percent, "label": global_label}, "stages": stages}
@@ -1163,6 +1189,11 @@ class PipelineApp:
             fps = float(video_metrics(resolve_video_source(previous_source)).get("fps") or 0) if previous_source else 0.0
             values = {key: snap_section_time(value, fps) if key in {"section_start", "section_end"} else value for key, value in values.items()}
         self.settings.setdefault(stage, {}).update({key: str(value) for key, value in values.items()})
+        # A changed setting may be the fix for the reason a phase would not start.
+        if stage == "global":
+            self.stage_errors.clear()
+        else:
+            self.stage_errors.pop(stage, None)
         if stage == "global" and {"source", "section_start", "section_end"} & set(values):
             self.log.append(f"Loading source material: {values.get('source')}")
             self.clear_derived_stage_inputs()
@@ -2150,6 +2181,38 @@ class PipelineApp:
         return self.upscale_command(values, source, output)
 
     def run_stage(self, stage_key: str) -> tuple[bool, str]:
+        # Run Whole Remaster's own thread can wait for a section trim; a click returns at once.
+        wait_for_section = threading.current_thread() is self.run_all_thread
+        ok, message = self._run_stage(stage_key, wait_for_section)
+        with self.lock:
+            if ok:
+                self.stage_errors.pop(stage_key, None)
+            else:
+                self.stage_errors[stage_key] = message
+        return ok, message
+
+    def source_section_ready(self, wait: bool) -> tuple[bool, str]:
+        """Make sure the trimmed section clip exists before a phase looks for its inputs.
+
+        The trim runs as the background job the page reports progress for. A click returns
+        straight away with that progress; Run Whole Remaster waits for it."""
+        if not source_section_is_active(self.settings) or not self.settings.get("global", {}).get("source"):
+            return True, ""
+        while True:
+            job = source_section_job_state(self.settings, retry=True)
+            if job.get("error"):
+                return False, f"Could not prepare selected source section: {job['error']}"
+            if not job.get("pending"):
+                return True, ""
+            if not wait:
+                return False, (
+                    f"Trimming the selected source section first ({job.get('percent', 0)}%). "
+                    "Its progress shows on the phase's bar; run the phase again when it finishes."
+                )
+            if self.run_all_cancel.wait(1.0) or self.quitting:
+                return False, "Stopped while the source section was being trimmed."
+
+    def _run_stage(self, stage_key: str, wait_for_section: bool = False) -> tuple[bool, str]:
         if self.quitting:
             return False, "ARP is shutting down."
         if stage_key == "cleanup" and not self.cleanup_enabled():
@@ -2169,6 +2232,11 @@ class PipelineApp:
         if stage_key == "upscale" and not self.upscale_enabled():
             return False, "Upscale is disabled on the Overview tab."
         stage = next(item for item in STAGES if item.key == stage_key)
+        # The phases below check for upstream files derived from the section clip, so the
+        # clip has to exist first or they report a missing video that is only still trimming.
+        ok, message = self.source_section_ready(wait_for_section)
+        if not ok:
+            return False, message
         if stage_key != "cleanup" and self.cleanup_enabled():
             clean_output = self.cleanup_output()
             if not clean_output or not resolve(clean_output).exists():
@@ -2910,7 +2978,8 @@ class PipelineApp:
                 self.hydrate_stage_inputs("outpaint")
 
     def run_all(self, keep_shots: bool = False) -> tuple[bool, str]:
-        threading.Thread(target=self._run_all_worker, kwargs={"keep_shots": keep_shots}, daemon=True).start()
+        self.run_all_thread = threading.Thread(target=self._run_all_worker, kwargs={"keep_shots": keep_shots}, daemon=True)
+        self.run_all_thread.start()
         return True, "Started whole remaster queue."
 
     def kept_shot_stage(self, stage_key: str) -> bool:
@@ -2923,6 +2992,8 @@ class PipelineApp:
         return bool(outputs) and len(self.existing_outputs(stage_key)) == len(outputs)
 
     def _run_all_worker(self, keep_shots: bool = False) -> None:
+        # A Stop pressed before this run must not cancel it.
+        self.run_all_cancel.clear()
         for stage in self.active_stages():
             if keep_shots and self.kept_shot_stage(stage.key):
                 with self.lock:
@@ -2940,6 +3011,8 @@ class PipelineApp:
                     self.log.append(f"{stage.title} is up to date (same inputs and settings as its last finished run); skipping it.")
                 self.hydrate_stage_inputs(stage.key)
                 continue
+            if self.run_all_cancel.is_set():
+                break
             ok, message = self.run_stage(stage.key)
             if not ok:
                 with self.lock:
@@ -3005,6 +3078,8 @@ class PipelineApp:
             finish()
 
     def stop(self) -> None:
+        self.run_all_cancel.set()
+        stop_source_section_trims()
         with self.lock:
             if self.process and self.process.poll() is None:
                 stage_values = self.settings.get(self.running_stage_key, {})

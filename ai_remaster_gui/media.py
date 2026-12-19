@@ -979,10 +979,45 @@ def source_section_video_args(settings: dict) -> list[str]:
     return intermediate_codec_args(profile, fast=True)
 
 def source_section_is_active(settings: dict) -> bool:
+    """True when the Overview range picks out part of the source.
+
+    A range covering the whole clip (the default the slider shows) is not a section: trimming
+    it would re-encode the entire source to an intermediate for no gain."""
     global_settings = settings.get("global", {})
     start = section_float(global_settings.get("section_start", "0"), 0.0)
     end = section_float(global_settings.get("section_end", ""), 0.0)
-    return end > start
+    if end <= start:
+        return False
+    return not section_covers_whole_source(global_settings.get("source", ""), start, end)
+
+
+def section_covers_whole_source(source_text: str, start: float, end: float) -> bool:
+    if not source_text:
+        return False
+    try:
+        source = resolve_video_source(source_text)
+        if not source.is_file():
+            return False
+        metrics = video_metrics(source)
+    except Exception:
+        return False
+    duration = float(metrics.get("duration") or 0)
+    if duration <= 0:
+        return False
+    # The slider snaps to frames and durations are rounded to milliseconds, so allow one frame.
+    tolerance = 1.0 / max(1.0, float(metrics.get("fps") or 24.0)) + 0.001
+    return start <= tolerance and end >= duration - tolerance
+
+
+def source_section_trim_progress(settings: dict) -> dict:
+    """The running background trim for the current section, without starting one."""
+    if not settings.get("global", {}).get("source", "") or not source_section_is_active(settings):
+        return {}
+    with _section_jobs_lock:
+        job = _section_jobs.get(str(source_section_output_for(settings)))
+        if job and job["running"]:
+            return {"percent": job["percent"], "label": job["label"]}
+    return {}
 
 def source_section_output_lock(output: Path) -> threading.Lock:
     """One lock per section clip, so a run waits for a background trim instead of racing it."""
